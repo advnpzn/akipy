@@ -64,8 +64,8 @@ def _checked_solution_response(
     if not isinstance(solution, dict):
         raise SolverError("Challenge solver returned an invalid final result")
     body = solution.get("response")
-    if body is None or body == b"" or body == "":
-        raise SolverError("Challenge solver returned an empty final result")
+    if not isinstance(body, (str, bytes)) or not body.strip():
+        raise SolverError("Challenge solver returned an invalid or empty final result")
     solved = response_from_solution(solution, request=request)
     if is_cloudflare_challenge(solved):
         raise SolverError("Challenge solver returned an unresolved challenge response")

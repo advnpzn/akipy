@@ -194,23 +194,28 @@ _OUTAGE_MESSAGE_MARKERS = (
 
 
 def _is_outage_message(message: str) -> bool:
-    lowered = message.lower()
-    return any(marker in lowered for marker in _OUTAGE_MESSAGE_MARKERS)
+    # A request field such as maxTimeout is not a report of a timeout.
+    return any(
+        re.search(rf"\b{re.escape(marker)}", message, re.IGNORECASE)
+        for marker in _OUTAGE_MESSAGE_MARKERS
+    )
 
 
 def _parse_solver_response(payload: Any, *, http_status: int = 200) -> dict[str, Any]:
+    message = ""
+    if isinstance(payload, dict):
+        message = str(payload.get("message") or payload.get("error") or "")
+    if http_status >= 500 or http_status in (408, 429):
+        raise SolverUnavailableError(
+            f"Challenge solver failed: {message or http_status}"
+        )
+    if http_status >= 400:
+        raise SolverError(
+            f"Challenge solver rejected the request: {message or http_status}"
+        )
     if not isinstance(payload, dict):
         raise SolverError(
             f"Challenge solver returned a non-object response: {type(payload).__name__}"
-        )
-    message = str(payload.get("message") or payload.get("error") or "")
-    if http_status >= 400:
-        if http_status >= 500 or http_status == 429 or _is_outage_message(message):
-            raise SolverUnavailableError(
-                f"Challenge solver failed: {message or http_status}"
-            )
-        raise SolverError(
-            f"Challenge solver rejected the request: {message or http_status}"
         )
     status = payload.get("status")
     if status != "ok":
@@ -229,11 +234,9 @@ def _read_solver_response(resp: httpx.Response) -> dict[str, Any]:
     try:
         body = resp.json()
     except ValueError as exc:
-        if resp.status_code >= 500 or resp.status_code == 429:
-            raise SolverUnavailableError(
-                f"Challenge solver returned HTTP {resp.status_code}"
-            ) from exc
-        raise SolverError("Challenge solver returned invalid JSON") from exc
+        if resp.status_code < 400:
+            raise SolverError("Challenge solver returned invalid JSON") from exc
+        body = None  # Classify the HTTP failure even without a JSON error body.
     return _parse_solver_response(body, http_status=resp.status_code)
 
 

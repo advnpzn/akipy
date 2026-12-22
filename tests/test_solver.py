@@ -249,6 +249,14 @@ def test_is_cloudflare_challenge_detects_cf_mitigated_header():
     assert is_cloudflare_challenge(response) is True
 
 
+@pytest.mark.parametrize("body", [[], {}, False, 0, "   ", b"\t"])
+def test_invalid_final_solver_body_is_rejected(body):
+    from akipy.utils import _checked_solution_response
+
+    with pytest.raises(SolverError):
+        _checked_solution_response({"status": 200, "response": body})
+
+
 def test_solver_response_classification():
     from akipy.exceptions import SolverUnavailableError
     from akipy.solver import solve_challenge
@@ -257,6 +265,20 @@ def test_solver_response_classification():
         (200, [], SolverError),
         (200, {}, SolverError),
         (400, {"status": "error", "message": "Missing cmd"}, SolverError),
+        (400, {"status": "error", "message": "Invalid connection option"}, SolverError),
+        (
+            200,
+            {"status": "error", "message": "maxTimeout must be numeric"},
+            SolverError,
+        ),
+        (
+            200,
+            {"status": "error", "message": "Timeout after 180 seconds"},
+            SolverUnavailableError,
+        ),
+        (408, {}, SolverUnavailableError),
+        (429, [], SolverUnavailableError),
+        (503, [], SolverUnavailableError),
         (200, {"status": "ok"}, SolverError),
         (
             503,
