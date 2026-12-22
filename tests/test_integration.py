@@ -68,15 +68,20 @@ def cf_clearance(solver_url: str) -> dict:
     Warm Cloudflare clearance once per module via GET on the site origin.
 
     Avoids every test opening a new FlareSolverr browser solve (often times out
-    when runs are stacked on CI).
+    when runs are stacked on CI). If the external solver is unavailable or
+    times out, skip website integration tests while independent mobile
+    integration coverage still runs.
     """
-    return solve_challenge(
-        solver_url=solver_url,
-        url="https://en.akinator.com/",
-        method="GET",
-        data=None,
-        max_timeout=_SOLVER_TIMEOUT_MS,
-    )
+    try:
+        return solve_challenge(
+            solver_url=solver_url,
+            url="https://en.akinator.com/",
+            method="GET",
+            data=None,
+            max_timeout=_SOLVER_TIMEOUT_MS,
+        )
+    except Exception as exc:
+        pytest.skip(f"Challenge solver unavailable: {exc}")
 
 
 def _apply_clearance(client: httpx.Client | httpx.AsyncClient, clearance: dict) -> None:
@@ -294,7 +299,7 @@ class TestSyncIntegration:
 
     def test_game_mode_object(self, aki: Akinator):
         """Different game modes must result in the proper index for the specified language"""
-        aki.start_game("en", game_mode="a")
+        aki.start_game("en", game_mode="o")
         assert aki.theme == 2
         assert isinstance(aki.theme, int)
         assert isinstance(aki.question, str) and len(aki.question) > 0
@@ -415,25 +420,25 @@ class TestAsyncIntegration:
         assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode(self, aki: Akinator):
-        await aki.start_game("en", game_mode="c")
-        assert aki.theme == 1
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="c")
+        assert async_aki.theme == 1
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode_animal(self, aki: Akinator):
-        await aki.start_game("en", game_mode="a")
-        assert aki.theme == 14
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode_animal(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="a")
+        assert async_aki.theme == 14
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode_object(self, aki: Akinator):
-        await aki.start_game("en", game_mode="a")
-        assert aki.theme == 2
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode_object(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="o")
+        assert async_aki.theme == 2
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @core
     @pytest.mark.asyncio

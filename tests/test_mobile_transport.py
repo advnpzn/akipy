@@ -69,6 +69,11 @@ class FakeMobileServer:
         continuation_soundlike: bool = False,
         two_candidates: bool = False,
         blocked_candidate: bool = False,
+        new_session_status: int = 200,
+        new_session_completion: str = "OK",
+        truncated_new_session: bool = False,
+        malformed_list: bool = False,
+        malformed_answer_no_step: bool = False,
     ) -> None:
         self.instances_status = instances_status
         self.new_session_fail = new_session_fail
@@ -78,6 +83,11 @@ class FakeMobileServer:
         self.continuation_soundlike = continuation_soundlike
         self.two_candidates = two_candidates
         self.blocked_candidate = blocked_candidate
+        self.new_session_status = new_session_status
+        self.new_session_completion = new_session_completion
+        self.truncated_new_session = truncated_new_session
+        self.malformed_list = malformed_list
+        self.malformed_answer_no_step = malformed_answer_no_step
         self.requests: list[tuple[str, str, str, dict[str, str]]] = []
         self.answer_calls = 0
         self.list_calls = 0
@@ -119,12 +129,21 @@ class FakeMobileServer:
 
         endpoint = path.rsplit("/", 1)[-1]
         if endpoint == "new_session":
-            if self.new_session_fail:
-                return self._json(
-                    request,
-                    {"completion": "KO - TECHNICAL ERROR"},
-                    status=200,
+            if self.truncated_new_session:
+                return httpx.Response(200, text='{"completion":', request=request)
+            if self.new_session_status != 200:
+                return httpx.Response(
+                    self.new_session_status,
+                    text="new session failed",
+                    request=request,
                 )
+            if self.new_session_fail or self.new_session_completion != "OK":
+                completion = (
+                    "KO - TECHNICAL ERROR"
+                    if self.new_session_fail
+                    else self.new_session_completion
+                )
+                return self._json(request, {"completion": completion})
             return self._json(
                 request,
                 {
@@ -157,17 +176,22 @@ class FakeMobileServer:
             self.answer_calls += 1
             step = str(int(params.get("step", "0")) + 1)
             question = "Second?" if self.answer_calls == 1 else "Third?"
+            parameters = self._question(question, step, "90.00000")
+            if self.malformed_answer_no_step:
+                parameters.pop("step")
             return self._json(
                 request,
-                {
-                    "completion": "OK",
-                    "parameters": self._question(question, step, "90.00000"),
-                },
+                {"completion": "OK", "parameters": parameters},
             )
         if endpoint == "list":
             self.list_calls += 1
             if self.list_fail:
                 return httpx.Response(503, text="list unavailable", request=request)
+            if self.malformed_list:
+                return self._json(
+                    request,
+                    {"completion": "OK", "parameters": "not-an-object"},
+                )
             elements = [
                 {
                     "element": {
@@ -593,3 +617,288 @@ def test_mobile_exclude_continuation_terminal_soundlike():
         assert aki.finished is True
         assert aki.soundlike is True
         assert aki.completion == "WARN - NO QUESTION"
+
+
+def test_failed_restart_preserves_previous_session_on_validation_error():
+    server = FakeMobileServer()
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game(language="en", child_mode=True, game_mode="c")
+        snapshot = (
+            aki.active_transport,
+            aki.lang,
+            aki.theme,
+            aki.child_mode,
+            aki.session,
+            aki.signature,
+            aki.question,
+            aki.step,
+            aki.uri,
+        )
+        with pytest.raises(InvalidLanguageError):
+            aki.start_game(language="not-a-language", child_mode=False, game_mode="c")
+        assert (
+            aki.active_transport,
+            aki.lang,
+            aki.theme,
+            aki.child_mode,
+            aki.session,
+            aki.signature,
+            aki.question,
+            aki.step,
+            aki.uri,
+        ) == snapshot
+        with pytest.raises(InvalidThemeError):
+            aki.start_game(language="ar", child_mode=False, game_mode="a")
+        assert (
+            aki.active_transport,
+            aki.lang,
+            aki.theme,
+            aki.child_mode,
+            aki.session,
+            aki.signature,
+            aki.question,
+            aki.step,
+            aki.uri,
+        ) == snapshot
+
+
+def test_failed_start_blocks_actions_instead_of_falling_back_to_web(mocker):
+    server = FakeMobileServer(new_session_fail=True)
+    web_handler = mocker.patch("akipy.akinator.request_handler")
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        with pytest.raises(AkinatorServerError):
+            aki.start_game()
+        assert aki.active_transport is None
+        with pytest.raises(GameStateUnknownError):
+            aki.answer("yes")
+        with pytest.raises(GameStateUnknownError):
+            aki.back()
+        with pytest.raises(GameStateUnknownError):
+            aki.choose()
+        with pytest.raises(GameStateUnknownError):
+            aki.exclude()
+        web_handler.assert_not_called()
+        assert not mobile_requests(server, "answer")
+
+
+def test_missing_step_in_answer_marks_state_unknown():
+    server = FakeMobileServer(malformed_answer_no_step=True)
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game()
+        with pytest.raises(GameStateUnknownError):
+            aki.answer("yes")
+        assert aki.step == "0"
+        with pytest.raises(GameStateUnknownError):
+            aki.answer("yes")
+
+
+def test_malformed_list_response_keeps_answer_usable():
+    server = FakeMobileServer(malformed_list=True)
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game()
+        aki.answer("yes")
+        assert aki.question == "Second?"
+        assert aki.step == "1"
+        assert aki.win is False
+
+
+def test_language_alias_uses_mobile_discovery():
+    server = FakeMobileServer()
+    with Akinator() as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game(language="english")
+        assert aki.lang == "en"
+        assert aki.active_transport == "mobile"
+
+
+def test_duplicate_choose_is_not_sent_again():
+    server = FakeMobileServer()
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game()
+        aki.answer("yes")
+        aki.choose()
+        assert aki.finished is True
+        assert len(mobile_requests(server, "choice")) == 1
+        aki.yes()
+        aki.choose()
+        assert len(mobile_requests(server, "choice")) == 1
+
+
+def test_web_duplicate_choose_is_not_sent_again(mocker):
+    response = httpx.Response(
+        200,
+        text='<html><span class="win-sentence">Yes</span></html>',
+        request=httpx.Request("POST", "https://en.akinator.com/choice"),
+    )
+    request = mocker.patch("akipy.akinator.request_handler", return_value=response)
+    with Akinator(transport="web") as aki:
+        aki.uri = "https://en.akinator.com"
+        aki.win = True
+        aki.finished = False
+        aki.id_proposition = "1"
+        aki.step = "5"
+        aki.choose()
+        assert request.call_count == 1
+        assert aki.finished is True
+        aki.yes()
+        aki.choose()
+        assert request.call_count == 1
+
+
+@pytest.mark.parametrize("failure", ["truncated", "504"])
+def test_ambiguous_mobile_start_does_not_retry_another_candidate(failure):
+    new_session_hosts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if host == "global3.akinator.com":
+            return httpx.Response(200, text=INSTANCES_XML, request=request)
+        if path.endswith("/new_session"):
+            new_session_hosts.append(host)
+            if host == "srv.test":
+                if failure == "truncated":
+                    return httpx.Response(200, text='{"completion":', request=request)
+                return httpx.Response(504, text="gateway timeout", request=request)
+            return httpx.Response(200, json={"completion": "OK"}, request=request)
+        return httpx.Response(404, request=request)
+
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(handler))
+        with pytest.raises((AkinatorServerError, httpx.HTTPStatusError)):
+            aki.start_game()
+    assert new_session_hosts == ["srv.test"]
+
+
+def test_retryable_mobile_start_uses_a_fresh_uid():
+    uids = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if host == "global3.akinator.com":
+            return httpx.Response(200, text=INSTANCES_XML, request=request)
+        if path.endswith("/new_session"):
+            uids.append(request.url.params["uid"])
+            if host == "srv.test":
+                return httpx.Response(
+                    200,
+                    json={"completion": "KO - REFUSED"},
+                    request=request,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "completion": "OK",
+                    "parameters": {
+                        "identification": {
+                            "channel": 0,
+                            "session": "s2",
+                            "signature": "sig2",
+                        },
+                        "step_information": FakeMobileServer._question(
+                            "From second?", "0"
+                        ),
+                    },
+                },
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(handler))
+        aki.start_game()
+        assert aki.active_transport == "mobile"
+        assert aki.session == "s2"
+    assert len(uids) == 2
+    assert uids[0] != uids[1]
+
+
+@pytest.mark.asyncio
+async def test_async_delayed_proposal_cannot_overwrite_new_game():
+    import asyncio
+
+    entered_list = asyncio.Event()
+    release_list = asyncio.Event()
+    sessions = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        endpoint = path.rsplit("/", 1)[-1]
+        if host == "global3.akinator.com":
+            return httpx.Response(200, text=INSTANCES_XML, request=request)
+        if endpoint == "new_session":
+            game = "old" if not sessions else "new"
+            sessions.append(game)
+            return httpx.Response(
+                200,
+                json={
+                    "completion": "OK",
+                    "parameters": {
+                        "identification": {
+                            "channel": 0,
+                            "session": game,
+                            "signature": f"sig-{game}",
+                        },
+                        "step_information": FakeMobileServer._question(
+                            f"{game} question?", "0"
+                        ),
+                    },
+                },
+                request=request,
+            )
+        if endpoint == "answer":
+            return httpx.Response(
+                200,
+                json={
+                    "completion": "OK",
+                    "parameters": FakeMobileServer._question(
+                        "old next?", "1", "90.00000"
+                    ),
+                },
+                request=request,
+            )
+        if endpoint == "list":
+            entered_list.set()
+            await release_list.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "completion": "OK",
+                    "parameters": {
+                        "elements": [
+                            {
+                                "element": {
+                                    "id": "1",
+                                    "name": "Old Guess",
+                                    "description": "Stale",
+                                    "valide_contrainte": "1",
+                                }
+                            }
+                        ]
+                    },
+                },
+                request=request,
+            )
+        return httpx.Response(404, request=request)
+
+    async with AsyncAkinator(transport="mobile") as aki:
+        aki.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await aki.start_game()
+        old_task = asyncio.create_task(aki.answer("yes"))
+        await entered_list.wait()
+        await aki.start_game()
+        assert aki.question == "new question?"
+        assert aki.session == "new"
+        release_list.set()
+        await old_task
+        assert aki.question == "new question?"
+        assert aki.session == "new"
+        assert aki.win is False
+        assert aki.name_proposition == ""

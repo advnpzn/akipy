@@ -134,10 +134,10 @@ class Akinator(_BaseAkinator):
         self._ensure_client()
         urls = directory.resolve_sync(self.client, language, game_mode)
         self._mobile_base_urls = urls
-        self._mobile_uid = secrets.token_hex(8)
-        params = mobile.new_session_params(child_mode, self._mobile_uid)
         last_error: Exception | None = None
         for index, base in enumerate(urls):
+            uid = secrets.token_hex(8)
+            params = mobile.new_session_params(child_mode, uid)
             try:
                 response = self.client.get(
                     f"{base}/new_session",
@@ -149,25 +149,22 @@ class Akinator(_BaseAkinator):
                 start = mobile.parse_start_response(data)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
-                continue
-            except httpx.HTTPStatusError as exc:
-                if (
-                    exc.response.status_code in {502, 503, 504}
-                    and index < len(urls) - 1
-                ):
-                    last_error = exc
+                if index < len(urls) - 1:
                     continue
-                raise
-            except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
-                raise AkinatorServerError(
-                    f"Mobile Akinator start timed out: {exc}"
-                ) from exc
-            except (ValueError, AkinatorServerError) as exc:
+                break
+            except mobile.RetryableStartRejection as exc:
                 last_error = exc
                 if index < len(urls) - 1:
                     continue
+                break
+            except httpx.ReadTimeout as exc:
+                raise AkinatorServerError(
+                    f"Mobile Akinator start timed out: {exc}"
+                ) from exc
+            except (ValueError, AkinatorServerError, httpx.HTTPError):
                 raise
             else:
+                self._mobile_uid = uid
                 self._mobile_uri = base
                 self._apply_mobile_start(start)
                 return
@@ -190,10 +187,16 @@ class Akinator(_BaseAkinator):
         """
         selected_language = language or "en"
         selected_mode = game_mode or "c"
+        normalized_language, available, selected, theme_id = self._resolve_region(
+            selected_language, selected_mode
+        )
         self.child_mode = child_mode
         self._child_mode_str = str(child_mode).lower()
-        self._set_region(lang=selected_language, mode=selected_mode)
-        self._active_transport = None
+        self.uri = f"https://{normalized_language}.akinator.com"
+        self.lang = normalized_language
+        self.available_themes = available
+        self.selected_theme = selected
+        self.theme = theme_id
 
         order = self._start_order(self.transport)
         errors: dict[str, Exception] = {}
@@ -201,17 +204,20 @@ class Akinator(_BaseAkinator):
             self._reset_start_state()
             try:
                 if name == "mobile":
-                    self._start_mobile(selected_language, child_mode, selected_mode)
+                    self._start_mobile(normalized_language, child_mode, selected_mode)
                 else:
                     self._start_web()
             except Exception as exc:
                 errors[name] = exc
                 if self.transport != "auto":
+                    self._start_failed = True
                     raise
                 continue
             self._active_transport = name
+            self._start_failed = False
             return self
 
+        self._start_failed = True
         web_error = errors.get("web")
         mobile_error = errors.get("mobile")
         last_error = errors[order[-1]]
@@ -269,11 +275,14 @@ class Akinator(_BaseAkinator):
             if mobile.check_completion(data) != "ok":
                 return False
             elements = mobile.parse_elements(data)
-        except (httpx.HTTPError, AkinatorServerError, TimeoutError, ValueError):
+        except Exception:
             return False
-        for element in elements:
-            if self._apply_mobile_candidate(element):
-                return True
+        try:
+            for element in elements:
+                if self._apply_mobile_candidate(element):
+                    return True
+        except Exception:
+            return False
         return False
 
     def _answer_mobile(self, answer_index: int):
@@ -360,6 +369,8 @@ class Akinator(_BaseAkinator):
             raise InvalidChoiceError(
                 "You can only choose when Akinator has proposed a win"
             )
+        if self.finished:
+            return self
         element = self._mobile_element_id or self.id_proposition
         if not element:
             raise AkinatorServerError("No character was proposed to choose")
@@ -453,6 +464,7 @@ class Akinator(_BaseAkinator):
         return self
 
     def answer(self, option: str | int):
+        self._ensure_game_actionable()
         if self.win:
             answer = get_answer_id(option)
             if answer == 0:
@@ -482,6 +494,7 @@ class Akinator(_BaseAkinator):
         return self
 
     def back(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
             return self._back_mobile()
         if (self._answer_depth == 0) or (
@@ -504,6 +517,7 @@ class Akinator(_BaseAkinator):
         return self
 
     def exclude(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
             return self._exclude_mobile()
         if not self.win:
@@ -529,12 +543,15 @@ class Akinator(_BaseAkinator):
         return self
 
     def choose(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
             return self._choose_mobile()
         if not self.win:
             raise InvalidChoiceError(
                 "You can only choose when Akinator has proposed a win"
             )
+        if self.finished:
+            return self
         data = {
             "step": self.step,
             "sid": self.theme,

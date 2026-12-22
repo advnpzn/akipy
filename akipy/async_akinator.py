@@ -139,10 +139,10 @@ class Akinator(_BaseAkinator):
         self._ensure_client()
         urls = await directory.resolve_async(self.client, language, game_mode)
         self._mobile_base_urls = urls
-        self._mobile_uid = secrets.token_hex(8)
-        params = mobile.new_session_params(child_mode, self._mobile_uid)
         last_error: Exception | None = None
         for index, base in enumerate(urls):
+            uid = secrets.token_hex(8)
+            params = mobile.new_session_params(child_mode, uid)
             try:
                 response = await self.client.get(
                     f"{base}/new_session",
@@ -154,25 +154,22 @@ class Akinator(_BaseAkinator):
                 start = mobile.parse_start_response(data)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 last_error = exc
-                continue
-            except httpx.HTTPStatusError as exc:
-                if (
-                    exc.response.status_code in {502, 503, 504}
-                    and index < len(urls) - 1
-                ):
-                    last_error = exc
+                if index < len(urls) - 1:
                     continue
-                raise
-            except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
-                raise AkinatorServerError(
-                    f"Mobile Akinator start timed out: {exc}"
-                ) from exc
-            except (ValueError, AkinatorServerError) as exc:
+                break
+            except mobile.RetryableStartRejection as exc:
                 last_error = exc
                 if index < len(urls) - 1:
                     continue
+                break
+            except httpx.ReadTimeout as exc:
+                raise AkinatorServerError(
+                    f"Mobile Akinator start timed out: {exc}"
+                ) from exc
+            except (ValueError, AkinatorServerError, httpx.HTTPError):
                 raise
             else:
+                self._mobile_uid = uid
                 self._mobile_uri = base
                 self._apply_mobile_start(start)
                 return
@@ -195,10 +192,16 @@ class Akinator(_BaseAkinator):
         """
         selected_language = language or "en"
         selected_mode = game_mode or "c"
+        normalized_language, available, selected, theme_id = self._resolve_region(
+            selected_language, selected_mode
+        )
         self.child_mode = child_mode
         self._child_mode_str = str(child_mode).lower()
-        self._set_region(selected_language, mode=selected_mode)
-        self._active_transport = None
+        self.uri = f"https://{normalized_language}.akinator.com"
+        self.lang = normalized_language
+        self.available_themes = available
+        self.selected_theme = selected
+        self.theme = theme_id
 
         order = self._start_order(self.transport)
         errors: dict[str, Exception] = {}
@@ -207,18 +210,21 @@ class Akinator(_BaseAkinator):
             try:
                 if name == "mobile":
                     await self._start_mobile(
-                        selected_language, child_mode, selected_mode
+                        normalized_language, child_mode, selected_mode
                     )
                 else:
                     await self._start_web()
             except Exception as exc:
                 errors[name] = exc
                 if self.transport != "auto":
+                    self._start_failed = True
                     raise
                 continue
             self._active_transport = name
+            self._start_failed = False
             return self
 
+        self._start_failed = True
         web_error = errors.get("web")
         mobile_error = errors.get("mobile")
         last_error = errors[order[-1]]
@@ -262,8 +268,11 @@ class Akinator(_BaseAkinator):
             raise
         return data
 
-    async def _probe_mobile_guess(self) -> bool:
-        if not self._mobile_guess_due():
+    def _is_stale(self, generation: int) -> bool:
+        return generation != self._generation
+
+    async def _probe_mobile_guess(self, generation: int) -> bool:
+        if self._is_stale(generation) or not self._mobile_guess_due():
             return False
         params = {
             **mobile.state_params(
@@ -279,19 +288,28 @@ class Akinator(_BaseAkinator):
         }
         try:
             data = await self._mobile_get("list", params, mutating=False)
+            if self._is_stale(generation):
+                return False
             if mobile.check_completion(data) != "ok":
                 return False
             elements = mobile.parse_elements(data)
         except asyncio.CancelledError:
             raise
-        except (httpx.HTTPError, AkinatorServerError, TimeoutError, ValueError):
+        except Exception:
             return False
-        for element in elements:
-            if self._apply_mobile_candidate(element):
-                return True
+        if self._is_stale(generation):
+            return False
+        try:
+            for element in elements:
+                if self._is_stale(generation):
+                    return False
+                if self._apply_mobile_candidate(element):
+                    return True
+        except Exception:
+            return False
         return False
 
-    async def _answer_mobile(self, answer_index: int):
+    async def _answer_mobile(self, answer_index: int, generation: int):
         self._ensure_mobile_usable()
         params = {
             **mobile.state_params(
@@ -303,13 +321,17 @@ class Akinator(_BaseAkinator):
             "answer": str(answer_index),
         }
         data = await self._mobile_get("answer", params, mutating=True)
+        if self._is_stale(generation):
+            return self
         try:
             completion = mobile.check_completion(data, allow_soundlike=True)
         except TimeoutError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         except AkinatorServerError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         if completion == "soundlike":
             self._apply_mobile_soundlike(str(data.get("completion") or ""))
@@ -318,17 +340,18 @@ class Akinator(_BaseAkinator):
             parameters = mobile.parse_question_parameters(data)
             self._apply_mobile_question(parameters, answer_index=answer_index)
         except AkinatorServerError as exc:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise GameStateUnknownError(
                 "The answer may have been applied, but the next question was "
                 "unusable; start a new game."
             ) from exc
         if self._answer_depth is not None:
             self._answer_depth += 1
-        await self._probe_mobile_guess()
+        await self._probe_mobile_guess(generation)
         return self
 
-    async def _back_mobile(self):
+    async def _back_mobile(self, generation: int):
         self._ensure_mobile_usable()
         if (self._answer_depth == 0) or (
             self._answer_depth is None and int(self.step or 0) <= 0
@@ -343,13 +366,17 @@ class Akinator(_BaseAkinator):
             "step": str(self.step or "0"),
         }
         data = await self._mobile_get("cancel_answer", params, mutating=True)
+        if self._is_stale(generation):
+            return self
         try:
             completion = mobile.check_completion(data, allow_soundlike=True)
         except TimeoutError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         except AkinatorServerError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         if completion == "soundlike":
             self._apply_mobile_soundlike(str(data.get("completion") or ""))
@@ -358,7 +385,8 @@ class Akinator(_BaseAkinator):
             parameters = mobile.parse_question_parameters(data)
             self._apply_mobile_question(parameters, going_back=True)
         except AkinatorServerError as exc:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise GameStateUnknownError(
                 "Going back may have succeeded, but the previous question was "
                 "unusable; start a new game."
@@ -369,12 +397,14 @@ class Akinator(_BaseAkinator):
             self._answer_depth -= 1
         return self
 
-    async def _choose_mobile(self):
+    async def _choose_mobile(self, generation: int):
         self._ensure_mobile_usable()
         if not self.win:
             raise InvalidChoiceError(
                 "You can only choose when Akinator has proposed a win"
             )
+        if self.finished:
+            return self
         element = self._mobile_element_id or self.id_proposition
         if not element:
             raise AkinatorServerError("No character was proposed to choose")
@@ -389,13 +419,17 @@ class Akinator(_BaseAkinator):
             "jackpot": "0",
         }
         data = await self._mobile_get("choice", params, mutating=True)
+        if self._is_stale(generation):
+            return self
         try:
             mobile.check_completion(data)
         except TimeoutError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         except AkinatorServerError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         self.finished = True
         self.win = True
@@ -405,7 +439,7 @@ class Akinator(_BaseAkinator):
         self.completion = "OK"
         return self
 
-    async def _exclude_mobile(self):
+    async def _exclude_mobile(self, generation: int):
         self._ensure_mobile_usable()
         if not self.win:
             raise InvalidChoiceError(
@@ -426,18 +460,24 @@ class Akinator(_BaseAkinator):
             "element": element,
         }
         data = await self._mobile_get("exclusion", params, mutating=True)
+        if self._is_stale(generation):
+            return self
         try:
             mobile.check_completion(data)
         except TimeoutError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise GameStateUnknownError(
                 "The proposal rejection had an uncertain outcome; start a new game."
             ) from None
         except AkinatorServerError as exc:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise GameStateUnknownError(
                 "Akinator did not accept the rejected proposal; start a new game."
             ) from exc
+        if self._is_stale(generation):
+            return self
         self._mobile_excluded_ids.add(str(element))
         try:
             continuation = await self._mobile_get(
@@ -453,6 +493,8 @@ class Akinator(_BaseAkinator):
                 },
                 mutating=False,
             )
+            if self._is_stale(generation):
+                return self
             completion = mobile.check_completion(continuation, allow_soundlike=True)
             if completion == "soundlike":
                 self._apply_mobile_soundlike(str(continuation.get("completion") or ""))
@@ -460,10 +502,12 @@ class Akinator(_BaseAkinator):
             parameters = mobile.parse_question_parameters(continuation)
             self._apply_mobile_question(parameters)
         except asyncio.CancelledError:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise
         except Exception as exc:
-            self._mobile_unusable = True
+            if not self._is_stale(generation):
+                self._mobile_unusable = True
             raise GameStateUnknownError(
                 "The proposal was rejected, but the next question could not be "
                 "read; start a new game."
@@ -471,6 +515,7 @@ class Akinator(_BaseAkinator):
         return self
 
     async def answer(self, option: str | int):
+        self._ensure_game_actionable()
         if self.win:
             answer = get_answer_id(option)
             if answer == 0:
@@ -481,8 +526,9 @@ class Akinator(_BaseAkinator):
                 "Only 'yes' or 'no' can be answered when Akinator has proposed a win"
             )
         answer_index = get_answer_id(option)
+        generation = self._generation
         if self._active_transport == "mobile":
-            return await self._answer_mobile(answer_index)
+            return await self._answer_mobile(answer_index, generation)
         data = self._base_data()
         data["answer"] = answer_index
         data["step_last_proposition"] = self.step_last_proposition
@@ -494,18 +540,22 @@ class Akinator(_BaseAkinator):
             solver_url=self.solver_url,
             solver_timeout=self.solver_timeout,
         )
+        if self._is_stale(generation):
+            return self
         self.handle_response(resp, answer_index=answer_index)
         if self._answer_depth is not None:
             self._answer_depth += 1
         return self
 
     async def back(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
-            return await self._back_mobile()
+            return await self._back_mobile(self._generation)
         if (self._answer_depth == 0) or (
             self._answer_depth is None and int(self.step) <= 0
         ):
             raise CantGoBackAnyFurther("You are already at the first question")
+        generation = self._generation
         resp = await async_request_handler(
             url=f"{self.uri}/cancel_answer",
             method="POST",
@@ -514,6 +564,8 @@ class Akinator(_BaseAkinator):
             solver_url=self.solver_url,
             solver_timeout=self.solver_timeout,
         )
+        if self._is_stale(generation):
+            return self
         self.handle_response(resp, going_back=True)
         self.win = False
         self.no_question = False
@@ -522,8 +574,9 @@ class Akinator(_BaseAkinator):
         return self
 
     async def exclude(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
-            return await self._exclude_mobile()
+            return await self._exclude_mobile(self._generation)
         if not self.win:
             raise InvalidChoiceError(
                 "You can only exclude when Akinator has proposed a win"
@@ -532,6 +585,7 @@ class Akinator(_BaseAkinator):
             return self.defeat()
         data = self._base_data()
         data["forward_answer"] = "0" if self.no_question else "1"
+        generation = self._generation
         resp = await async_request_handler(
             url=f"{self.uri}/exclude",
             method="POST",
@@ -540,6 +594,8 @@ class Akinator(_BaseAkinator):
             solver_url=self.solver_url,
             solver_timeout=self.solver_timeout,
         )
+        if self._is_stale(generation):
+            return self
         if self.no_question:
             self.handle_soundlike_transition(resp)
         else:
@@ -547,12 +603,16 @@ class Akinator(_BaseAkinator):
         return self
 
     async def choose(self):
+        self._ensure_game_actionable()
         if self._active_transport == "mobile":
-            return await self._choose_mobile()
+            return await self._choose_mobile(self._generation)
         if not self.win:
             raise InvalidChoiceError(
                 "You can only choose when Akinator has proposed a win"
             )
+        if self.finished:
+            return self
+        generation = self._generation
         data = {
             "step": self.step,
             "sid": self.theme,
@@ -574,6 +634,8 @@ class Akinator(_BaseAkinator):
             solver_url=self.solver_url,
             solver_timeout=self.solver_timeout,
         )
+        if self._is_stale(generation):
+            return self
         if resp.status_code not in range(200, 400):
             resp.raise_for_status()
         self.finished = True

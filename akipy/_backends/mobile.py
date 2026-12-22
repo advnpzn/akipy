@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import html
-from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from .._models import MobileStart
 from ..exceptions import AkinatorServerError
 
 MOBILE_HEADERS = {
@@ -17,14 +17,15 @@ MOBILE_HEADERS = {
 THEME_SUBJECT = {"c": "1", "a": "14", "o": "2"}
 GUESS_THRESHOLD = 80.0
 _SOUNDLIKE_COMPLETIONS = {"SOUNDLIKE", "WARN - NO QUESTION"}
+_RETRYABLE_START_COMPLETIONS = {
+    "KO - REFUSED",
+    "KO - BAD URL",
+    "KO - MISSING PARAMETERS",
+}
 
 
-@dataclass(frozen=True, slots=True)
-class MobileStart:
-    channel: str
-    session: str
-    signature: str
-    step_info: dict[str, Any]
+class RetryableStartRejection(AkinatorServerError):
+    """A start rejection from one mobile candidate that may be retried elsewhere."""
 
 
 def new_session_params(child_mode: bool, uid: str) -> dict[str, str]:
@@ -80,6 +81,13 @@ def check_completion(data: dict[str, Any], *, allow_soundlike: bool = False) -> 
 
 
 def parse_start_response(data: dict[str, Any]) -> MobileStart:
+    completion = str(data.get("completion") or "")
+    if completion == "KO - TIMEOUT":
+        raise TimeoutError("The session has timed out.")
+    if completion in _RETRYABLE_START_COMPLETIONS:
+        raise RetryableStartRejection(
+            f"Akinator rejected the start request: {completion}"
+        )
     if check_completion(data) != "ok":
         raise AkinatorServerError("Akinator rejected the start request")
     parameters = data.get("parameters")
@@ -92,7 +100,12 @@ def parse_start_response(data: dict[str, Any]) -> MobileStart:
     session = str(identification.get("session") or "")
     signature = str(identification.get("signature") or "")
     question = step_information.get("question")
-    if not session or not signature or question is None:
+    if (
+        not session
+        or not signature
+        or question is None
+        or step_information.get("step") is None
+    ):
         raise AkinatorServerError("Akinator start response is missing session data")
     return MobileStart(
         channel=str(identification.get("channel", 0)),
@@ -122,18 +135,29 @@ def parse_scores(info: dict[str, Any]) -> list[float] | None:
 
 def parse_question_parameters(data: dict[str, Any]) -> dict[str, Any]:
     parameters = data.get("parameters")
-    if not isinstance(parameters, dict) or parameters.get("question") is None:
+    if not isinstance(parameters, dict):
+        raise AkinatorServerError("Akinator response is missing parameters")
+    if parameters.get("question") is None:
         raise AkinatorServerError("Akinator response did not include a question")
+    step = parameters.get("step")
+    if step is None:
+        raise AkinatorServerError("Akinator response did not include a step")
+    try:
+        int(str(step))
+    except ValueError as exc:
+        raise AkinatorServerError("Akinator response included an invalid step") from exc
     return parameters
 
 
 def parse_elements(data: dict[str, Any]) -> list[dict[str, Any]]:
-    parameters = data.get("parameters") or {}
+    parameters = data.get("parameters")
+    if not isinstance(parameters, dict):
+        raise AkinatorServerError("Akinator list response is missing parameters")
     elements = parameters.get("elements") or []
     if isinstance(elements, dict):
         elements = [elements]
     if not isinstance(elements, list):
-        return []
+        raise AkinatorServerError("Akinator list response has invalid elements")
     result: list[dict[str, Any]] = []
     for item in elements:
         element = item.get("element") if isinstance(item, dict) else None
@@ -145,6 +169,8 @@ def parse_elements(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def parse_proposal(element: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(element, dict):
+        return None
     element_id = str(element.get("id") or element.get("id_base") or "")
     if not element_id:
         return None

@@ -121,6 +121,12 @@ def _handle_cloudflare_sync(
     )
     apply_solver_solution(client, solution)
 
+    # The solver already performed the original request. Replaying a
+    # non-idempotent request (e.g. POST /answer) after a full solver solve could
+    # apply a mutation twice, so return the solver's response directly.
+    if method.upper() not in {"GET", "HEAD"}:
+        return response_from_solution(solution, request=response.request)
+
     retry = _direct_request(client, method, url, **request_kwargs)
     if not is_cloudflare_challenge(retry):
         return retry
@@ -170,6 +176,9 @@ async def _handle_cloudflare_async(
         max_timeout=solver_timeout,
     )
     apply_solver_solution(client, solution)
+
+    if method.upper() not in {"GET", "HEAD"}:
+        return response_from_solution(solution, request=response.request)
 
     retry = await _async_direct_request(client, method, url, **request_kwargs)
     if not is_cloudflare_challenge(retry):

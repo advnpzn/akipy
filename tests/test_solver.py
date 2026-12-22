@@ -407,6 +407,86 @@ class TestRequestHandlerCloudflare:
         assert resp.status_code == 200
         assert mock_client.request.await_count == 2
 
+    def test_cf_solver_does_not_replay_mutating_post(self, mocker):
+        mock_client = mocker.Mock(spec=httpx.Client)
+        mock_client.headers = httpx.Headers()
+        mock_client.cookies = httpx.Cookies()
+        cf = httpx.Response(
+            403,
+            headers={"cf-ray": "x", "server": "cloudflare"},
+            content=b"Just a moment...",
+            request=httpx.Request("POST", "https://en.akinator.com/answer"),
+        )
+        mock_client.request.side_effect = [cf, cf]
+        harvest = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "<html>origin</html>",
+        }
+        solved = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "applied once",
+        }
+        solve = mocker.patch(
+            "akipy.utils.solve_challenge", side_effect=[harvest, solved]
+        )
+        mocker.patch("akipy.utils.apply_solver_solution")
+
+        resp = request_handler(
+            url="https://en.akinator.com/answer",
+            method="POST",
+            data={"step": "1"},
+            client=mock_client,
+            solver_url="http://localhost:8191/v1",
+        )
+        assert resp.text == "applied once"
+        assert mock_client.request.call_count == 2
+        assert solve.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_async_cf_solver_does_not_replay_mutating_post(self, mocker):
+        mock_client = mocker.Mock(spec=httpx.AsyncClient)
+        mock_client.headers = httpx.Headers()
+        mock_client.cookies = httpx.Cookies()
+        cf = httpx.Response(
+            403,
+            headers={"cf-ray": "x", "server": "cloudflare"},
+            content=b"Just a moment...",
+            request=httpx.Request("POST", "https://en.akinator.com/answer"),
+        )
+        mock_client.request = AsyncMock(side_effect=[cf, cf])
+        harvest = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "<html>origin</html>",
+        }
+        solved = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "applied once",
+        }
+        solve = mocker.patch(
+            "akipy.utils.async_solve_challenge",
+            new=AsyncMock(side_effect=[harvest, solved]),
+        )
+        mocker.patch("akipy.utils.apply_solver_solution")
+
+        resp = await async_request_handler(
+            url="https://en.akinator.com/answer",
+            method="POST",
+            data={"step": "1"},
+            client=mock_client,
+            solver_url="http://localhost:8191/v1",
+        )
+        assert resp.text == "applied once"
+        assert mock_client.request.await_count == 2
+        assert solve.await_count == 2
+
 
 class TestAkinatorConstructor:
     def test_default_no_solver(self, monkeypatch):
