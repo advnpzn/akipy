@@ -508,6 +508,31 @@ class TestRequestHandlerCloudflare:
         assert solve.await_count == 2
 
 
+def test_solver_parser_typeerror_propagates_not_solver_error(mocker):
+    from akipy.solver import solve_challenge
+
+    mocker.patch(
+        "akipy.solver.httpx.Client.post",
+        return_value=httpx.Response(200, json={"status": "ok", "solution": {}}),
+    )
+    mocker.patch(
+        "akipy.solver._parse_solver_response",
+        side_effect=TypeError("simulated parser regression"),
+    )
+    with pytest.raises(TypeError, match="simulated parser regression"):
+        solve_challenge("https://solver.test", "https://example.test", "GET")
+
+
+def test_web_integration_fixture_only_skips_solver_outage(mocker):
+    from tests import test_integration as web_tests
+
+    mocker.patch.object(
+        web_tests, "solve_challenge", side_effect=TypeError("programming error")
+    )
+    with pytest.raises(TypeError, match="programming error"):
+        web_tests.cf_clearance.__wrapped__("https://solver.test")
+
+
 class TestAkinatorConstructor:
     def test_default_no_solver(self, monkeypatch):
         monkeypatch.delenv("AKIPY_SOLVER_URL", raising=False)

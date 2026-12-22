@@ -17,6 +17,7 @@ from .exceptions import (
     InvalidLanguageError,
     InvalidThemeError,
     SolverError,
+    SolverUnavailableError,
     StartGameError,
 )
 
@@ -32,5 +33,6 @@ __all__ = [
     "InvalidLanguageError",
     "InvalidThemeError",
     "SolverError",
+    "SolverUnavailableError",
     "StartGameError",
 ]

@@ -29,6 +29,7 @@ class GameStateMixin:
     transport: str
     _active_transport: str | None
     _start_failed: bool
+    _web_unusable: bool
     _generation: int
     flag_photo: str | int | None
     photo: str | None
@@ -80,6 +81,11 @@ class GameStateMixin:
             raise GameStateUnknownError(
                 "The last start_game() attempt failed; start a new game."
             )
+        if self._web_unusable:
+            raise GameStateUnknownError(
+                "The previous website request had an uncertain outcome; "
+                "start a new game."
+            )
 
     @staticmethod
     def _start_order(transport: str) -> tuple[str, ...]:
@@ -91,6 +97,7 @@ class GameStateMixin:
         self._generation += 1
         self._active_transport = None
         self._start_failed = False
+        self._web_unusable = False
         self.flag_photo = None
         self.photo = None
         self.pseudo = None

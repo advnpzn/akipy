@@ -398,17 +398,19 @@ class TestAkinatorExclude:
         assert aki.win is False
         assert aki.id_proposition == ""
 
-    def test_exclude_when_finished_calls_defeat(self, initialized_akinator, mocker):
-        """Test that exclude when finished calls defeat"""
+    def test_exclude_when_finished_is_terminal_noop(self, initialized_akinator, mocker):
+        """Finished games are terminal; exclude does not reinterpret a win as defeat."""
         aki = initialized_akinator
         aki.win = True
         aki.finished = True
-
         mock_defeat = mocker.patch.object(aki, "defeat", return_value=aki)
 
-        aki.exclude()
+        result = aki.exclude()
 
-        mock_defeat.assert_called_once()
+        assert result is aki
+        mock_defeat.assert_not_called()
+        assert aki.win is True
+        assert aki.finished is True
 
 
 class TestAkinatorChoose:

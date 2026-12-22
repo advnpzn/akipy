@@ -17,7 +17,7 @@ from akipy import (
 from akipy._backends import directory
 from akipy._backends.directory import ServerDirectory, parse_instances
 from akipy.async_akinator import Akinator as AsyncAkinator
-from akipy.exceptions import CantGoBackAnyFurther, InvalidChoiceError
+from akipy.exceptions import CantGoBackAnyFurther, InvalidChoiceError, SolverError
 
 INSTANCES_XML = """<?xml version="1.0" encoding="utf-8"?>
 <RESULT><PARAMETERS>
@@ -1224,3 +1224,135 @@ async def test_concurrent_async_choose_submits_choice_once():
         await aki.answer("yes")
         await asyncio.gather(aki.choose(), aki.choose())
         assert len(mobile_requests(server, "choice")) == 1
+
+
+def test_web_answer_timeout_requires_restart_and_does_not_resubmit_step():
+    steps = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/game":
+            return httpx.Response(200, text=WEB_GAME_HTML, request=request)
+        if request.url.path == "/answer":
+            from urllib.parse import parse_qs
+
+            steps.append(parse_qs(request.content.decode())["step"][0])
+            raise httpx.ReadTimeout("server may have accepted", request=request)
+        return httpx.Response(404, request=request)
+
+    with Akinator(solver_url="", transport="web") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(handler))
+        aki.start_game()
+        with pytest.raises(httpx.HTTPError):
+            aki.yes()
+        with pytest.raises(GameStateUnknownError):
+            aki.yes()
+        assert steps == ["1"]
+
+
+def test_finished_game_result_is_final_until_restart():
+    server = FakeMobileServer()
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game()
+        aki.answer("yes")
+        aki.choose()
+        assert aki.finished and aki.win
+        aki.no()
+        aki.back()
+        aki.exclude()
+        assert aki.finished and aki.win
+        assert not mobile_requests(server, "exclusion")
+
+
+def test_child_mode_blocked_game_stays_terminal_on_back():
+    server = FakeMobileServer(blocked_candidate=True)
+    with Akinator(transport="mobile") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(server))
+        aki.start_game(child_mode=True)
+        aki.answer("yes")
+        assert aki.finished and aki.child_mode_blocked
+        before = len(server.requests)
+        aki.back()
+        assert aki.finished and aki.child_mode_blocked
+        assert len(server.requests) == before
+
+
+def test_start_game_has_docstring():
+    assert Akinator.start_game.__doc__ is not None
+    assert AsyncAkinator.start_game.__doc__ is not None
+
+
+@pytest.mark.asyncio
+async def test_async_close_waits_for_inflight_answer_and_does_not_reopen_client():
+    import asyncio
+    from unittest.mock import patch
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    server = FakeMobileServer()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/answer"):
+            entered.set()
+            await resume.wait()
+        return server(request)
+
+    factory = httpx.AsyncClient
+
+    def replacement(**kwargs):
+        return factory(transport=httpx.MockTransport(server))
+
+    async with AsyncAkinator(transport="mobile") as aki:
+        aki.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        await aki.start_game()
+        with patch(
+            "akipy.async_akinator.httpx.AsyncClient", side_effect=replacement
+        ) as created:
+            task = asyncio.create_task(aki.yes())
+            await asyncio.wait_for(entered.wait(), 2)
+            closing = asyncio.create_task(aki.close())
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.wait_for(asyncio.gather(task, closing), 2)
+            assert created.call_count == 0
+            assert aki.client is None
+
+
+def test_unresolved_solver_response_is_not_a_win(mocker):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/game":
+            return httpx.Response(200, text=WEB_GAME_HTML, request=request)
+        if request.url.path == "/answer":
+            return httpx.Response(
+                200,
+                json={
+                    "completion": "OK",
+                    "id_proposition": "22",
+                    "name_proposition": "Example",
+                },
+                request=request,
+            )
+        return httpx.Response(
+            403,
+            headers={"cf-ray": "test"},
+            text="Just a moment...",
+            request=request,
+        )
+
+    with Akinator(transport="web", solver_url="https://solver.test") as aki:
+        aki.client = httpx.Client(transport=httpx.MockTransport(handler))
+        aki.start_game()
+        aki.yes()
+        assert aki.win and not aki.finished
+        unresolved = {
+            "status": 200,
+            "response": "<html><title>Just a moment...</title></html>",
+        }
+        solver = mocker.patch(
+            "akipy.utils.solve_challenge",
+            side_effect=[{"status": 200}, unresolved],
+        )
+        with pytest.raises(SolverError):
+            aki.choose()
+        assert solver.call_count == 2
+        assert not (aki.win and aki.finished)

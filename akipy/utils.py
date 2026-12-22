@@ -58,6 +58,15 @@ async def _async_direct_request(
     return await client.request(method, url, headers=headers, **kwargs)
 
 
+def _checked_solution_response(
+    solution: dict, request: httpx.Request | None = None
+) -> httpx.Response:
+    solved = response_from_solution(solution, request=request)
+    if is_cloudflare_challenge(solved):
+        raise SolverError("Challenge solver returned an unresolved challenge response")
+    return solved
+
+
 def _resolve_solver_args(
     solver_url: str | None,
     solver_timeout: int | None,
@@ -125,14 +134,14 @@ def _handle_cloudflare_sync(
     # non-idempotent request (e.g. POST /answer) after a full solver solve could
     # apply a mutation twice, so return the solver's response directly.
     if method.upper() not in {"GET", "HEAD"}:
-        return response_from_solution(solution, request=response.request)
+        return _checked_solution_response(solution, request=response.request)
 
     retry = _direct_request(client, method, url, **request_kwargs)
     if not is_cloudflare_challenge(retry):
         return retry
 
     # Last resort: use the solver's already-fetched body
-    return response_from_solution(solution, request=retry.request)
+    return _checked_solution_response(solution, request=retry.request)
 
 
 async def _handle_cloudflare_async(
@@ -178,13 +187,13 @@ async def _handle_cloudflare_async(
     apply_solver_solution(client, solution)
 
     if method.upper() not in {"GET", "HEAD"}:
-        return response_from_solution(solution, request=response.request)
+        return _checked_solution_response(solution, request=response.request)
 
     retry = await _async_direct_request(client, method, url, **request_kwargs)
     if not is_cloudflare_challenge(retry):
         return retry
 
-    return response_from_solution(solution, request=retry.request)
+    return _checked_solution_response(solution, request=retry.request)
 
 
 def request_handler(

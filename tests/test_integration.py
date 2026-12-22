@@ -27,7 +27,7 @@ import pytest
 
 from akipy import Akinator
 from akipy.async_akinator import Akinator as AsyncAkinator
-from akipy.exceptions import SolverError
+from akipy.exceptions import SolverUnavailableError
 from akipy.solver import apply_solver_solution, normalize_solver_url, solve_challenge
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -81,7 +81,7 @@ def cf_clearance(solver_url: str) -> dict:
             data=None,
             max_timeout=_SOLVER_TIMEOUT_MS,
         )
-    except SolverError as exc:
+    except SolverUnavailableError as exc:
         pytest.skip(f"Challenge solver unavailable: {exc}")
 
 

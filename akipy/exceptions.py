@@ -65,7 +65,13 @@ class CloudflareBlockedError(Exception):
 
 
 class SolverError(Exception):
-    """Raise when a challenge solver (FlareSolverr, TRAWL, etc.) fails or returns non-ok."""
+    """Raise when a challenge solver (FlareSolverr, TRAWL, etc.) fails or returns bad data."""
+
+    pass
+
+
+class SolverUnavailableError(SolverError):
+    """Raise when a challenge solver cannot be reached or reports an external failure."""
 
     pass
 

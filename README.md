@@ -174,12 +174,19 @@ print(aki.active_transport)                  # "mobile" or "web"
 A started game stays on the transport it selected. `active_transport` is
 `None` before a successful start and after a failed start. Calling
 `start_game()` again negotiates fresh; mobile games get a new device UID.
+Invalid local start options (unknown language/theme) raise before changing the
+previous game; a valid start request that fails retires the previous game and
+leaves `active_transport` as `None`.
 
 If every auto transport fails to start, `StartGameError` is raised with
 `web_error` and `mobile_error` attributes. If a transport error leaves game
-state uncertain (for example, an exclusion rejection was acknowledged but the
-continuation question failed), `GameStateUnknownError` is raised and further
-game actions require starting a new game.
+state uncertain (for example, a timed-out web mutation or an exclusion
+rejection was acknowledged but the continuation question failed),
+`GameStateUnknownError` is raised and further game actions require starting a
+new game.
+
+Once a game finishes, its result is final until `start_game()` is called
+again; late actions return without changing the outcome or sending requests.
 
 Mobile games still provide `akitude` and `akitude_url` / `akinator_image_url`
 using the same mood PNG logic and website URL as web games, plus character

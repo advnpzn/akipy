@@ -83,6 +83,7 @@ class _BaseAkinator(GameStateMixin):
         self._mobile_step_last: str = ""
         self._generation: int = 0
         self._start_failed: bool = False
+        self._web_unusable: bool = False
         self.flag_photo: str | int | None = None
         self.photo: str | None = None
         self.pseudo: str | None = None

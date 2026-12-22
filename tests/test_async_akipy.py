@@ -440,17 +440,19 @@ class TestAsyncAkinatorExclude:
         assert aki.id_proposition == ""
 
     @pytest.mark.asyncio
-    async def test_exclude_when_finished_calls_defeat(self, mocker):
-        """Test that exclude when finished calls defeat"""
+    async def test_exclude_when_finished_is_terminal_noop(self, mocker):
+        """Finished games are terminal; exclude does not reinterpret a win as defeat."""
         aki = AsyncAkinator()
         aki.win = True
         aki.finished = True
-
         mock_defeat = mocker.patch.object(aki, "defeat", return_value=aki)
 
-        await aki.exclude()
+        result = await aki.exclude()
 
-        mock_defeat.assert_called_once()
+        assert result is aki
+        mock_defeat.assert_not_called()
+        assert aki.win is True
+        assert aki.finished is True
 
 
 class TestAsyncAkinatorChoose:

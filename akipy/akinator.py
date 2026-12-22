@@ -180,14 +180,14 @@ class Akinator(_BaseAkinator):
         child_mode: bool = False,
         game_mode: str | None = "c",
     ):
+        """
+        Start the Akinator game. English, non-child mode, and the theme "character" are used by default.
+        :param language: "en"
+        :param child_mode: False
+        :param game_mode: "c"
+        :return: self
+        """
         with self._sync_lock:
-            """
-            Start the Akinator game. English, non-child mode, and the theme "character" are used by default.
-            :param language: "en"
-            :param child_mode: False
-            :param game_mode: "c"
-            :return: self
-            """
             selected_language = language or "en"
             selected_mode = game_mode or "c"
             normalized_language, available, selected, theme_id = self._resolve_region(
@@ -413,7 +413,7 @@ class Akinator(_BaseAkinator):
                 "You can only exclude when Akinator has proposed a win"
             )
         if self.finished:
-            return self.defeat()
+            return self
         element = self._mobile_element_id or self.id_proposition
         if not element:
             raise AkinatorServerError("No character was proposed to exclude")
@@ -471,6 +471,8 @@ class Akinator(_BaseAkinator):
     def answer(self, option: str | int):
         with self._sync_lock:
             self._ensure_game_actionable()
+            if self.finished:
+                return self
             if self.win:
                 answer = get_answer_id(option)
                 if answer == 0:
@@ -486,81 +488,95 @@ class Akinator(_BaseAkinator):
             data = self._base_data()
             data["answer"] = answer_index
             data["step_last_proposition"] = self.step_last_proposition
-            resp = request_handler(
-                url=f"{self.uri}/answer",
-                method="POST",
-                data=data,
-                client=self.client,
-                solver_url=self.solver_url,
-                solver_timeout=self.solver_timeout,
-            )
-            self.handle_response(resp, answer_index=answer_index)
-            if self._answer_depth is not None:
-                self._answer_depth += 1
+            try:
+                resp = request_handler(
+                    url=f"{self.uri}/answer",
+                    method="POST",
+                    data=data,
+                    client=self.client,
+                    solver_url=self.solver_url,
+                    solver_timeout=self.solver_timeout,
+                )
+                self.handle_response(resp, answer_index=answer_index)
+                if self._answer_depth is not None:
+                    self._answer_depth += 1
+            except Exception:
+                self._web_unusable = True
+                raise
             return self
 
     def back(self):
         with self._sync_lock:
             self._ensure_game_actionable()
+            if self.finished:
+                return self
             if self._active_transport == "mobile":
                 return self._back_mobile()
             if (self._answer_depth == 0) or (
                 self._answer_depth is None and int(self.step) <= 0
             ):
                 raise CantGoBackAnyFurther("You are already at the first question")
-            resp = request_handler(
-                url=f"{self.uri}/cancel_answer",
-                method="POST",
-                data=self._base_data(),
-                client=self.client,
-                solver_url=self.solver_url,
-                solver_timeout=self.solver_timeout,
-            )
-            self.handle_response(resp, going_back=True)
-            self.win = False
-            self.no_question = False
-            if self._answer_depth is not None:
-                self._answer_depth -= 1
+            try:
+                resp = request_handler(
+                    url=f"{self.uri}/cancel_answer",
+                    method="POST",
+                    data=self._base_data(),
+                    client=self.client,
+                    solver_url=self.solver_url,
+                    solver_timeout=self.solver_timeout,
+                )
+                self.handle_response(resp, going_back=True)
+                self.win = False
+                self.no_question = False
+                if self._answer_depth is not None:
+                    self._answer_depth -= 1
+            except Exception:
+                self._web_unusable = True
+                raise
             return self
 
     def exclude(self):
         with self._sync_lock:
             self._ensure_game_actionable()
+            if self.finished:
+                return self
             if self._active_transport == "mobile":
                 return self._exclude_mobile()
             if not self.win:
                 raise InvalidChoiceError(
                     "You can only exclude when Akinator has proposed a win"
                 )
-            if self.finished:
-                return self.defeat()
             data = self._base_data()
             data["forward_answer"] = "0" if self.no_question else "1"
-            resp = request_handler(
-                url=f"{self.uri}/exclude",
-                method="POST",
-                data=data,
-                client=self.client,
-                solver_url=self.solver_url,
-                solver_timeout=self.solver_timeout,
-            )
-            if self.no_question:
-                self.handle_soundlike_transition(resp)
-            else:
-                self.handle_response(resp)
+            try:
+                resp = request_handler(
+                    url=f"{self.uri}/exclude",
+                    method="POST",
+                    data=data,
+                    client=self.client,
+                    solver_url=self.solver_url,
+                    solver_timeout=self.solver_timeout,
+                )
+                if self.no_question:
+                    self.handle_soundlike_transition(resp)
+                else:
+                    self.handle_response(resp)
+            except Exception:
+                self._web_unusable = True
+                raise
             return self
 
     def choose(self):
         with self._sync_lock:
             self._ensure_game_actionable()
+            if self.finished:
+                return self
             if self._active_transport == "mobile":
                 return self._choose_mobile()
             if not self.win:
                 raise InvalidChoiceError(
                     "You can only choose when Akinator has proposed a win"
                 )
-            if self.finished:
-                return self
             data = {
                 "step": self.step,
                 "sid": self.theme,
@@ -573,35 +589,41 @@ class Akinator(_BaseAkinator):
             }
             if self.signature is not None:
                 data["signature"] = self.signature
-            resp = request_handler(
-                url=f"{self.uri}/choice",
-                method="POST",
-                data=data,
-                client=self.client,
-                follow_redirects=True,
-                solver_url=self.solver_url,
-                solver_timeout=self.solver_timeout,
-            )
-            if resp.status_code not in range(200, 400):
-                resp.raise_for_status()
-            self.finished = True
-            self.win = True
-            self.akitude = "triomphe.png"
-            self.id_proposition = ""
             try:
-                text = resp.text
-                win_message = html.unescape(WIN_MESSAGE_PATTERN.search(text).group(1))
-                already_played = html.unescape(
-                    ALREADY_PLAYED_PATTERN.search(text).group(1)
+                resp = request_handler(
+                    url=f"{self.uri}/choice",
+                    method="POST",
+                    data=data,
+                    client=self.client,
+                    follow_redirects=True,
+                    solver_url=self.solver_url,
+                    solver_timeout=self.solver_timeout,
                 )
-                times_selected = TIMES_SELECTED_PATTERN.search(text).group(1)
-                times = html.unescape(TIMES_PATTERN.search(text).group(1))
-                self.question = (
-                    f"{win_message}\n{already_played} {times_selected} {times}"
-                )
+                if resp.status_code not in range(200, 400):
+                    resp.raise_for_status()
+                self.finished = True
+                self.win = True
+                self.akitude = "triomphe.png"
+                self.id_proposition = ""
+                try:
+                    text = resp.text
+                    win_message = html.unescape(
+                        WIN_MESSAGE_PATTERN.search(text).group(1)
+                    )
+                    already_played = html.unescape(
+                        ALREADY_PLAYED_PATTERN.search(text).group(1)
+                    )
+                    times_selected = TIMES_SELECTED_PATTERN.search(text).group(1)
+                    times = html.unescape(TIMES_PATTERN.search(text).group(1))
+                    self.question = (
+                        f"{win_message}\n{already_played} {times_selected} {times}"
+                    )
+                except Exception:
+                    pass
+                self.progression = "100.00000"
             except Exception:
-                pass
-            self.progression = "100.00000"
+                self._web_unusable = True
+                raise
             return self
 
     def yes(self):
@@ -610,11 +632,19 @@ class Akinator(_BaseAkinator):
     def no(self):
         return self.answer("no")
 
-    def close(self):
+    def _close_client(self) -> None:
         client = getattr(self, "client", None)
         if client is not None:
             client.close()
             self.client = None
+
+    def close(self):
+        lock = getattr(self, "_sync_lock", None)
+        if lock is None:
+            self._close_client()
+            return
+        with lock:
+            self._close_client()
 
     def __enter__(self):
         return self
