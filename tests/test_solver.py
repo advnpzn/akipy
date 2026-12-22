@@ -219,6 +219,26 @@ class TestApplySolutionAndResponseFromSolution:
         assert "cleared" in resp.text
 
 
+def test_response_from_solution_strips_decoded_encoding_headers():
+    resp = response_from_solution(
+        {
+            "status": 200,
+            "response": "decoded body",
+            "headers": {
+                "Content-Type": "text/html",
+                "Content-Encoding": "gzip",
+                "Content-Length": "99999",
+                "Transfer-Encoding": "chunked",
+            },
+        },
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    assert resp.status_code == 200
+    assert resp.text == "decoded body"
+    assert "content-encoding" not in resp.headers
+    assert resp.headers["content-length"] == str(len("decoded body"))
+
+
 class TestRequestHandlerCloudflare:
     def test_success_skips_solver(self, mocker):
         mock_client = mocker.Mock(spec=httpx.Client)

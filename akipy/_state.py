@@ -5,7 +5,13 @@ from __future__ import annotations
 import html
 from typing import Any
 
-from ._backends.mobile import GUESS_THRESHOLD, parse_proposal, parse_scores
+from ._backends.mobile import (
+    GUESS_THRESHOLD,
+    parse_proposal,
+    parse_scores,
+    validate_progression,
+    validate_step,
+)
 from ._mood import MOOD_IMAGES, mood_for_score
 from ._models import MobileStart
 from .dicts import LANG_MAP, THEME_ID, THEMES
@@ -130,11 +136,11 @@ class GameStateMixin:
             raise AkinatorServerError(
                 "Akinator start response did not include a question"
             )
-        if step_info.get("step") is None:
-            raise AkinatorServerError("Akinator start response did not include a step")
+        step = validate_step(step_info.get("step"))
+        progression = validate_progression(step_info.get("progression"))
         self.question = html.unescape(str(question))
-        self.step = str(step_info["step"])
-        self.progression = str(step_info.get("progression", "0.00000"))
+        self.step = step
+        self.progression = progression
         self.akitude = "defi.png"
         self._mood_states = ["serein+"]
         self._akitude_history = ["defi"]
@@ -168,23 +174,15 @@ class GameStateMixin:
         question = parameters.get("question")
         if question is None:
             raise AkinatorServerError("Akinator response did not include a question")
-        step = parameters.get("step")
-        if step is None:
-            raise AkinatorServerError("Akinator response did not include a step")
-        try:
-            int(str(step))
-        except ValueError as exc:
-            raise AkinatorServerError(
-                "Akinator response included an invalid step"
-            ) from exc
+        step = validate_step(parameters.get("step"))
+        progression = validate_progression(parameters.get("progression"))
         if going_back:
             self._restore_akitude()
         elif answer_index is not None:
             self._advance_akitude(answer_index)
         self.question = html.unescape(str(question))
-        self.step = str(step)
-        if parameters.get("progression") is not None:
-            self.progression = str(parameters["progression"])
+        self.step = step
+        self.progression = progression
         self.finished = False
         self.win = False
         self.no_question = False

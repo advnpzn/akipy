@@ -172,7 +172,8 @@ jobs:
         # Smoke subset only (~10 tests). Full suite: local `pytest -m integration`.
         # Tests share one module-level CF cookie warm-up to avoid stacking FS solves.
         run: >
-          uv run pytest -m "integration and integration_core" -v --no-cov
+          uv run pytest tests/test_integration.py
+          -m "integration and integration_core" -v --no-cov
           --override-ini="addopts=-v --strict-markers --tb=short"
         timeout-minutes: 30
 

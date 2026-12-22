@@ -315,6 +315,13 @@ def response_from_solution(
     sol_headers = solution.get("headers") or {}
     if isinstance(sol_headers, dict):
         headers = {str(k): str(v) for k, v in sol_headers.items()}
+    # Solver responses are already decoded text/bytes. Retaining encoding or
+    # length headers from the upstream response makes httpx try to decompress
+    # or truncate the reconstructed body.
+    stripped = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+    headers = {
+        key: value for key, value in headers.items() if key.lower() not in stripped
+    }
 
     return httpx.Response(
         status_code=status,

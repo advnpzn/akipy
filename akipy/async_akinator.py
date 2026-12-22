@@ -27,6 +27,7 @@ import asyncio
 import html
 import secrets
 import warnings
+from contextlib import asynccontextmanager
 
 try:
     import httpx
@@ -97,6 +98,29 @@ class Akinator(_BaseAkinator):
             solver_timeout=resolved_timeout,
             transport=transport,
         )
+        self._op_lock = asyncio.Lock()
+        self._op_lock_owner: asyncio.Task | None = None
+        self._op_lock_depth = 0
+
+    @asynccontextmanager
+    async def _locked(self):
+        task = asyncio.current_task()
+        if self._op_lock_owner is task:
+            self._op_lock_depth += 1
+            try:
+                yield
+            finally:
+                self._op_lock_depth -= 1
+            return
+        await self._op_lock.acquire()
+        self._op_lock_owner = task
+        self._op_lock_depth = 1
+        try:
+            yield
+        finally:
+            self._op_lock_depth = 0
+            self._op_lock_owner = None
+            self._op_lock.release()
 
     def _ensure_client(self) -> None:
         if self.client is None:
@@ -183,55 +207,61 @@ class Akinator(_BaseAkinator):
         child_mode: bool = False,
         game_mode: str | None = "c",
     ):
-        """
-        Start the Akinator game. English, non-child mode, and the theme "character" are used by default.
-        :param language: "en"
-        :param child_mode: False
-        :param game_mode: 0
-        :return: self
-        """
-        selected_language = language or "en"
-        selected_mode = game_mode or "c"
-        normalized_language, available, selected, theme_id = self._resolve_region(
-            selected_language, selected_mode
-        )
-        self.child_mode = child_mode
-        self._child_mode_str = str(child_mode).lower()
-        self.uri = f"https://{normalized_language}.akinator.com"
-        self.lang = normalized_language
-        self.available_themes = available
-        self.selected_theme = selected
-        self.theme = theme_id
-
-        order = self._start_order(self.transport)
-        errors: dict[str, Exception] = {}
-        for name in order:
-            self._reset_start_state()
+        async with self._locked():
             try:
-                if name == "mobile":
-                    await self._start_mobile(
-                        normalized_language, child_mode, selected_mode
-                    )
-                else:
-                    await self._start_web()
-            except Exception as exc:
-                errors[name] = exc
-                if self.transport != "auto":
-                    self._start_failed = True
-                    raise
-                continue
-            self._active_transport = name
-            self._start_failed = False
-            return self
+                """
+                Start the Akinator game. English, non-child mode, and the theme "character" are used by default.
+                :param language: "en"
+                :param child_mode: False
+                :param game_mode: 0
+                :return: self
+                """
+                selected_language = language or "en"
+                selected_mode = game_mode or "c"
+                normalized_language, available, selected, theme_id = (
+                    self._resolve_region(selected_language, selected_mode)
+                )
+                self.child_mode = child_mode
+                self._child_mode_str = str(child_mode).lower()
+                self.uri = f"https://{normalized_language}.akinator.com"
+                self.lang = normalized_language
+                self.available_themes = available
+                self.selected_theme = selected
+                self.theme = theme_id
 
-        self._start_failed = True
-        web_error = errors.get("web")
-        mobile_error = errors.get("mobile")
-        last_error = errors[order[-1]]
-        raise StartGameError(
-            web_error=web_error,
-            mobile_error=mobile_error,
-        ) from last_error
+                order = self._start_order(self.transport)
+                errors: dict[str, Exception] = {}
+                for name in order:
+                    self._reset_start_state()
+                    try:
+                        if name == "mobile":
+                            await self._start_mobile(
+                                normalized_language, child_mode, selected_mode
+                            )
+                        else:
+                            await self._start_web()
+                    except Exception as exc:
+                        errors[name] = exc
+                        if self.transport != "auto":
+                            self._start_failed = True
+                            raise
+                        continue
+                    self._active_transport = name
+                    self._start_failed = False
+                    return self
+
+                self._start_failed = True
+                web_error = errors.get("web")
+                mobile_error = errors.get("mobile")
+                last_error = errors[order[-1]]
+                raise StartGameError(
+                    web_error=web_error,
+                    mobile_error=mobile_error,
+                ) from last_error
+            except asyncio.CancelledError:
+                self._start_failed = True
+                self._active_transport = None
+                raise
 
     def _ensure_mobile_usable(self) -> None:
         if self._mobile_unusable:
@@ -515,144 +545,152 @@ class Akinator(_BaseAkinator):
         return self
 
     async def answer(self, option: str | int):
-        self._ensure_game_actionable()
-        if self.win:
-            answer = get_answer_id(option)
-            if answer == 0:
-                return await self.choose()
-            if answer == 1:
-                return await self.exclude()
-            raise InvalidChoiceError(
-                "Only 'yes' or 'no' can be answered when Akinator has proposed a win"
+        async with self._locked():
+            self._ensure_game_actionable()
+            if self.win:
+                answer = get_answer_id(option)
+                if answer == 0:
+                    return await self.choose()
+                if answer == 1:
+                    return await self.exclude()
+                raise InvalidChoiceError(
+                    "Only 'yes' or 'no' can be answered when Akinator has proposed a win"
+                )
+            answer_index = get_answer_id(option)
+            generation = self._generation
+            if self._active_transport == "mobile":
+                return await self._answer_mobile(answer_index, generation)
+            data = self._base_data()
+            data["answer"] = answer_index
+            data["step_last_proposition"] = self.step_last_proposition
+            resp = await async_request_handler(
+                url=f"{self.uri}/answer",
+                method="POST",
+                data=data,
+                client=self.client,
+                solver_url=self.solver_url,
+                solver_timeout=self.solver_timeout,
             )
-        answer_index = get_answer_id(option)
-        generation = self._generation
-        if self._active_transport == "mobile":
-            return await self._answer_mobile(answer_index, generation)
-        data = self._base_data()
-        data["answer"] = answer_index
-        data["step_last_proposition"] = self.step_last_proposition
-        resp = await async_request_handler(
-            url=f"{self.uri}/answer",
-            method="POST",
-            data=data,
-            client=self.client,
-            solver_url=self.solver_url,
-            solver_timeout=self.solver_timeout,
-        )
-        if self._is_stale(generation):
+            if self._is_stale(generation):
+                return self
+            self.handle_response(resp, answer_index=answer_index)
+            if self._answer_depth is not None:
+                self._answer_depth += 1
             return self
-        self.handle_response(resp, answer_index=answer_index)
-        if self._answer_depth is not None:
-            self._answer_depth += 1
-        return self
 
     async def back(self):
-        self._ensure_game_actionable()
-        if self._active_transport == "mobile":
-            return await self._back_mobile(self._generation)
-        if (self._answer_depth == 0) or (
-            self._answer_depth is None and int(self.step) <= 0
-        ):
-            raise CantGoBackAnyFurther("You are already at the first question")
-        generation = self._generation
-        resp = await async_request_handler(
-            url=f"{self.uri}/cancel_answer",
-            method="POST",
-            data=self._base_data(),
-            client=self.client,
-            solver_url=self.solver_url,
-            solver_timeout=self.solver_timeout,
-        )
-        if self._is_stale(generation):
+        async with self._locked():
+            self._ensure_game_actionable()
+            if self._active_transport == "mobile":
+                return await self._back_mobile(self._generation)
+            if (self._answer_depth == 0) or (
+                self._answer_depth is None and int(self.step) <= 0
+            ):
+                raise CantGoBackAnyFurther("You are already at the first question")
+            generation = self._generation
+            resp = await async_request_handler(
+                url=f"{self.uri}/cancel_answer",
+                method="POST",
+                data=self._base_data(),
+                client=self.client,
+                solver_url=self.solver_url,
+                solver_timeout=self.solver_timeout,
+            )
+            if self._is_stale(generation):
+                return self
+            self.handle_response(resp, going_back=True)
+            self.win = False
+            self.no_question = False
+            if self._answer_depth is not None:
+                self._answer_depth -= 1
             return self
-        self.handle_response(resp, going_back=True)
-        self.win = False
-        self.no_question = False
-        if self._answer_depth is not None:
-            self._answer_depth -= 1
-        return self
 
     async def exclude(self):
-        self._ensure_game_actionable()
-        if self._active_transport == "mobile":
-            return await self._exclude_mobile(self._generation)
-        if not self.win:
-            raise InvalidChoiceError(
-                "You can only exclude when Akinator has proposed a win"
+        async with self._locked():
+            self._ensure_game_actionable()
+            if self._active_transport == "mobile":
+                return await self._exclude_mobile(self._generation)
+            if not self.win:
+                raise InvalidChoiceError(
+                    "You can only exclude when Akinator has proposed a win"
+                )
+            if self.finished:
+                return self.defeat()
+            data = self._base_data()
+            data["forward_answer"] = "0" if self.no_question else "1"
+            generation = self._generation
+            resp = await async_request_handler(
+                url=f"{self.uri}/exclude",
+                method="POST",
+                data=data,
+                client=self.client,
+                solver_url=self.solver_url,
+                solver_timeout=self.solver_timeout,
             )
-        if self.finished:
-            return self.defeat()
-        data = self._base_data()
-        data["forward_answer"] = "0" if self.no_question else "1"
-        generation = self._generation
-        resp = await async_request_handler(
-            url=f"{self.uri}/exclude",
-            method="POST",
-            data=data,
-            client=self.client,
-            solver_url=self.solver_url,
-            solver_timeout=self.solver_timeout,
-        )
-        if self._is_stale(generation):
+            if self._is_stale(generation):
+                return self
+            if self.no_question:
+                self.handle_soundlike_transition(resp)
+            else:
+                self.handle_response(resp)
             return self
-        if self.no_question:
-            self.handle_soundlike_transition(resp)
-        else:
-            self.handle_response(resp)
-        return self
 
     async def choose(self):
-        self._ensure_game_actionable()
-        if self._active_transport == "mobile":
-            return await self._choose_mobile(self._generation)
-        if not self.win:
-            raise InvalidChoiceError(
-                "You can only choose when Akinator has proposed a win"
+        async with self._locked():
+            self._ensure_game_actionable()
+            if self._active_transport == "mobile":
+                return await self._choose_mobile(self._generation)
+            if not self.win:
+                raise InvalidChoiceError(
+                    "You can only choose when Akinator has proposed a win"
+                )
+            if self.finished:
+                return self
+            generation = self._generation
+            data = {
+                "step": self.step,
+                "sid": self.theme,
+                "session": self.session,
+                "identifiant": self.identifiant,
+                "pid": self.id_proposition,
+                "charac_name": self.name_proposition,
+                "charac_desc": self.description_proposition,
+                "pflag_photo": self.flag_photo,
+            }
+            if self.signature is not None:
+                data["signature"] = self.signature
+            resp = await async_request_handler(
+                url=f"{self.uri}/choice",
+                method="POST",
+                data=data,
+                client=self.client,
+                follow_redirects=True,
+                solver_url=self.solver_url,
+                solver_timeout=self.solver_timeout,
             )
-        if self.finished:
+            if self._is_stale(generation):
+                return self
+            if resp.status_code not in range(200, 400):
+                resp.raise_for_status()
+            self.finished = True
+            self.win = True
+            self.akitude = "triomphe.png"
+            self.id_proposition = ""
+            try:
+                text = resp.text
+                win_message = html.unescape(WIN_MESSAGE_PATTERN.search(text).group(1))
+                already_played = html.unescape(
+                    ALREADY_PLAYED_PATTERN.search(text).group(1)
+                )
+                times_selected = TIMES_SELECTED_PATTERN.search(text).group(1)
+                times = html.unescape(TIMES_PATTERN.search(text).group(1))
+                self.question = (
+                    f"{win_message}\n{already_played} {times_selected} {times}"
+                )
+            except Exception:
+                pass
+            self.progression = "100.00000"
             return self
-        generation = self._generation
-        data = {
-            "step": self.step,
-            "sid": self.theme,
-            "session": self.session,
-            "identifiant": self.identifiant,
-            "pid": self.id_proposition,
-            "charac_name": self.name_proposition,
-            "charac_desc": self.description_proposition,
-            "pflag_photo": self.flag_photo,
-        }
-        if self.signature is not None:
-            data["signature"] = self.signature
-        resp = await async_request_handler(
-            url=f"{self.uri}/choice",
-            method="POST",
-            data=data,
-            client=self.client,
-            follow_redirects=True,
-            solver_url=self.solver_url,
-            solver_timeout=self.solver_timeout,
-        )
-        if self._is_stale(generation):
-            return self
-        if resp.status_code not in range(200, 400):
-            resp.raise_for_status()
-        self.finished = True
-        self.win = True
-        self.akitude = "triomphe.png"
-        self.id_proposition = ""
-        try:
-            text = resp.text
-            win_message = html.unescape(WIN_MESSAGE_PATTERN.search(text).group(1))
-            already_played = html.unescape(ALREADY_PLAYED_PATTERN.search(text).group(1))
-            times_selected = TIMES_SELECTED_PATTERN.search(text).group(1)
-            times = html.unescape(TIMES_PATTERN.search(text).group(1))
-            self.question = f"{win_message}\n{already_played} {times_selected} {times}"
-        except Exception:
-            pass
-        self.progression = "100.00000"
-        return self
 
     async def yes(self):
         return await self.answer("yes")

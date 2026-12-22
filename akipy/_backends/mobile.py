@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 from typing import Any
 
 import httpx
@@ -26,6 +27,57 @@ _RETRYABLE_START_COMPLETIONS = {
 
 class RetryableStartRejection(AkinatorServerError):
     """A start rejection from one mobile candidate that may be retried elsewhere."""
+
+
+def validate_step(value: Any, *, field: str = "step") -> str:
+    if value is None:
+        raise AkinatorServerError(f"Akinator response did not include a {field}")
+    text = str(value).strip()
+    try:
+        numeric = int(text)
+    except ValueError as exc:
+        raise AkinatorServerError(
+            f"Akinator response included an invalid {field}: {text!r}"
+        ) from exc
+    if numeric < 0:
+        raise AkinatorServerError(
+            f"Akinator response included an invalid {field}: {text!r}"
+        )
+    return text
+
+
+def validate_progression(value: Any, *, field: str = "progression") -> str:
+    if value is None:
+        raise AkinatorServerError(f"Akinator response did not include a {field}")
+    text = str(value).strip()
+    try:
+        numeric = float(text)
+    except ValueError as exc:
+        raise AkinatorServerError(
+            f"Akinator response included an invalid {field}: {text!r}"
+        ) from exc
+    if not math.isfinite(numeric) or not 0.0 <= numeric <= 100.0:
+        raise AkinatorServerError(
+            f"Akinator response included an invalid {field}: {text!r}"
+        )
+    return text
+
+
+def validate_identification(identification: Any) -> tuple[str, str, str]:
+    if not isinstance(identification, dict):
+        raise AkinatorServerError("Akinator response is missing identification data")
+    session = str(identification.get("session") or "").strip()
+    signature = str(identification.get("signature") or "").strip()
+    channel_raw = identification.get("channel", 0)
+    try:
+        channel = str(int(str(channel_raw)))
+    except ValueError as exc:
+        raise AkinatorServerError(
+            "Akinator response included an invalid channel"
+        ) from exc
+    if not session or not signature:
+        raise AkinatorServerError("Akinator response is missing session data")
+    return channel, session, signature
 
 
 def new_session_params(child_mode: bool, uid: str) -> dict[str, str]:
@@ -93,22 +145,18 @@ def parse_start_response(data: dict[str, Any]) -> MobileStart:
     parameters = data.get("parameters")
     if not isinstance(parameters, dict):
         raise AkinatorServerError("Akinator start response is missing parameters")
-    identification = parameters.get("identification")
+    channel, session, signature = validate_identification(
+        parameters.get("identification")
+    )
     step_information = parameters.get("step_information")
-    if not isinstance(identification, dict) or not isinstance(step_information, dict):
+    if not isinstance(step_information, dict):
         raise AkinatorServerError("Akinator start response is incomplete")
-    session = str(identification.get("session") or "")
-    signature = str(identification.get("signature") or "")
-    question = step_information.get("question")
-    if (
-        not session
-        or not signature
-        or question is None
-        or step_information.get("step") is None
-    ):
-        raise AkinatorServerError("Akinator start response is missing session data")
+    if step_information.get("question") is None:
+        raise AkinatorServerError("Akinator start response is missing a question")
+    validate_step(step_information.get("step"))
+    validate_progression(step_information.get("progression"))
     return MobileStart(
-        channel=str(identification.get("channel", 0)),
+        channel=channel,
         session=session,
         signature=signature,
         step_info=step_information,
@@ -139,13 +187,8 @@ def parse_question_parameters(data: dict[str, Any]) -> dict[str, Any]:
         raise AkinatorServerError("Akinator response is missing parameters")
     if parameters.get("question") is None:
         raise AkinatorServerError("Akinator response did not include a question")
-    step = parameters.get("step")
-    if step is None:
-        raise AkinatorServerError("Akinator response did not include a step")
-    try:
-        int(str(step))
-    except ValueError as exc:
-        raise AkinatorServerError("Akinator response included an invalid step") from exc
+    validate_step(parameters.get("step"))
+    validate_progression(parameters.get("progression"))
     return parameters
 
 
