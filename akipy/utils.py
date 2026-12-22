@@ -61,6 +61,11 @@ async def _async_direct_request(
 def _checked_solution_response(
     solution: dict, request: httpx.Request | None = None
 ) -> httpx.Response:
+    if not isinstance(solution, dict):
+        raise SolverError("Challenge solver returned an invalid final result")
+    body = solution.get("response")
+    if body is None or body == b"" or body == "":
+        raise SolverError("Challenge solver returned an empty final result")
     solved = response_from_solution(solution, request=request)
     if is_cloudflare_challenge(solved):
         raise SolverError("Challenge solver returned an unresolved challenge response")

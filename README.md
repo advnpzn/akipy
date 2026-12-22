@@ -179,11 +179,12 @@ previous game; a valid start request that fails retires the previous game and
 leaves `active_transport` as `None`.
 
 If every auto transport fails to start, `StartGameError` is raised with
-`web_error` and `mobile_error` attributes. If a transport error leaves game
-state uncertain (for example, a timed-out web mutation or an exclusion
-rejection was acknowledged but the continuation question failed),
-`GameStateUnknownError` is raised and further game actions require starting a
-new game.
+`web_error` and `mobile_error` attributes. If a web mutation times out or
+otherwise has an uncertain result, the original transport error is propagated
+and subsequent game actions raise `GameStateUnknownError` until a new
+`start_game()` succeeds. An acknowledged mobile exclusion whose continuation
+question fails raises `GameStateUnknownError` immediately and requires a fresh
+start.
 
 Once a game finishes, its result is final until `start_game()` is called
 again; late actions return without changing the outcome or sending requests.

@@ -239,6 +239,51 @@ def test_response_from_solution_strips_decoded_encoding_headers():
     assert resp.headers["content-length"] == str(len("decoded body"))
 
 
+def test_is_cloudflare_challenge_detects_cf_mitigated_header():
+    response = httpx.Response(
+        200,
+        headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+        content=b"<html>generic interstitial</html>",
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    assert is_cloudflare_challenge(response) is True
+
+
+def test_solver_response_classification():
+    from akipy.exceptions import SolverUnavailableError
+    from akipy.solver import solve_challenge
+
+    cases = [
+        (200, [], SolverError),
+        (200, {}, SolverError),
+        (400, {"status": "error", "message": "Missing cmd"}, SolverError),
+        (200, {"status": "ok"}, SolverError),
+        (
+            503,
+            {"status": "error", "message": "Service unavailable"},
+            SolverUnavailableError,
+        ),
+    ]
+    for status, body, expected in cases:
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request, status=status, body=body: httpx.Response(
+                    status, json=body
+                )
+            )
+        ) as client:
+            with pytest.raises(SolverError) as caught:
+                solve_challenge(
+                    "https://solver.test",
+                    "https://website.test",
+                    "GET",
+                    client=client,
+                )
+            assert isinstance(caught.value, SolverUnavailableError) == (
+                expected is SolverUnavailableError
+            )
+
+
 class TestRequestHandlerCloudflare:
     def test_success_skips_solver(self, mocker):
         mock_client = mocker.Mock(spec=httpx.Client)

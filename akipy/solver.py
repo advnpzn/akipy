@@ -85,9 +85,14 @@ def is_cloudflare_challenge(response: httpx.Response) -> bool:
     try:
         server = headers.get("server", "").lower()
         has_cf_ray = "cf-ray" in headers
+        cf_mitigated = str(headers.get("cf-mitigated", "") or "").lower()
     except Exception:
         server = ""
         has_cf_ray = False
+        cf_mitigated = ""
+
+    if "challenge" in cf_mitigated:
+        return True
 
     try:
         body = response.text or ""
@@ -172,15 +177,64 @@ def apply_solver_solution(
 apply_flaresolverr_solution = apply_solver_solution  # alias
 
 
-def _parse_solver_response(payload: dict[str, Any]) -> dict[str, Any]:
+_OUTAGE_MESSAGE_MARKERS = (
+    "timeout",
+    "timed out",
+    "unavailable",
+    "connection",
+    "connect",
+    "refused",
+    "reset",
+    "temporarily",
+    "overloaded",
+    "rate limit",
+    "service error",
+    "server error",
+)
+
+
+def _is_outage_message(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _OUTAGE_MESSAGE_MARKERS)
+
+
+def _parse_solver_response(payload: Any, *, http_status: int = 200) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise SolverError(
+            f"Challenge solver returned a non-object response: {type(payload).__name__}"
+        )
+    message = str(payload.get("message") or payload.get("error") or "")
+    if http_status >= 400:
+        if http_status >= 500 or http_status == 429 or _is_outage_message(message):
+            raise SolverUnavailableError(
+                f"Challenge solver failed: {message or http_status}"
+            )
+        raise SolverError(
+            f"Challenge solver rejected the request: {message or http_status}"
+        )
     status = payload.get("status")
     if status != "ok":
-        message = payload.get("message") or payload.get("error") or str(payload)
-        raise SolverUnavailableError(f"Challenge solver failed: {message}")
+        if status == "error" and _is_outage_message(message):
+            raise SolverUnavailableError(
+                f"Challenge solver failed: {message or payload!r}"
+            )
+        raise SolverError(f"Challenge solver failed: {message or payload!r}")
     solution = payload.get("solution")
     if not isinstance(solution, dict):
         raise SolverError("Challenge solver response missing solution object")
     return solution
+
+
+def _read_solver_response(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        if resp.status_code >= 500 or resp.status_code == 429:
+            raise SolverUnavailableError(
+                f"Challenge solver returned HTTP {resp.status_code}"
+            ) from exc
+        raise SolverError("Challenge solver returned invalid JSON") from exc
+    return _parse_solver_response(body, http_status=resp.status_code)
 
 
 def solve_challenge(
@@ -214,23 +268,7 @@ def solve_challenge(
             raise SolverUnavailableError(
                 f"Failed to contact challenge solver at {endpoint}: {e}"
             ) from e
-        # Prefer structured solver errors (e.g. TRAWL 400 JSON) over bare HTTP status
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-            except ValueError:
-                body = None
-            if isinstance(body, dict) and body.get("status") == "error":
-                message = body.get("message") or body.get("error") or resp.text
-                raise SolverUnavailableError(f"Challenge solver failed: {message}")
-            raise SolverUnavailableError(
-                f"Challenge solver returned HTTP {resp.status_code}"
-            )
-        try:
-            body = resp.json()
-        except ValueError as e:
-            raise SolverError("Challenge solver returned invalid JSON") from e
-        return _parse_solver_response(body)
+        return _read_solver_response(resp)
     finally:
         if owns_client:
             solver_client.close()
@@ -264,22 +302,7 @@ async def async_solve_challenge(
             raise SolverUnavailableError(
                 f"Failed to contact challenge solver at {endpoint}: {e}"
             ) from e
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-            except ValueError:
-                body = None
-            if isinstance(body, dict) and body.get("status") == "error":
-                message = body.get("message") or body.get("error") or resp.text
-                raise SolverUnavailableError(f"Challenge solver failed: {message}")
-            raise SolverUnavailableError(
-                f"Challenge solver returned HTTP {resp.status_code}"
-            )
-        try:
-            body = resp.json()
-        except ValueError as e:
-            raise SolverError("Challenge solver returned invalid JSON") from e
-        return _parse_solver_response(body)
+        return _read_solver_response(resp)
     finally:
         if owns_client:
             await solver_client.aclose()
