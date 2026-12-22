@@ -10,12 +10,20 @@ from typing import Any
 
 import httpx
 
+from ._backends.mobile import (
+    GUESS_THRESHOLD,
+    MobileStart,
+    parse_proposal,
+    parse_scores,
+)
 from .dicts import THEME_ID, THEMES, LANG_MAP
 from .exceptions import AkinatorServerError, InvalidLanguageError, InvalidThemeError
 from .solver import (
     DEFAULT_SOLVER_TIMEOUT_MS,
     normalize_solver_url,
 )
+
+VALID_TRANSPORTS = {"auto", "web", "mobile"}
 
 # Compiled once at import time, shared by both subclasses
 SESSION_PATTERN = re.compile(r"#session'\).val\('(.+?)'\)")
@@ -144,7 +152,21 @@ class _BaseAkinator:
         self,
         solver_url: str | None = None,
         solver_timeout: int = DEFAULT_SOLVER_TIMEOUT_MS,
+        *,
+        transport: str = "auto",
     ) -> None:
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError("transport must be one of: 'auto', 'web', or 'mobile'")
+        self.transport = transport
+        self._active_transport: str | None = None
+        self._mobile_base_urls: list[str] = []
+        self._mobile_uri: str | None = None
+        self._mobile_uid: str | None = None
+        self._mobile_channel: str | None = None
+        self._mobile_element_id: str = ""
+        self._mobile_excluded_ids: set[str] = set()
+        self._mobile_unusable: bool = False
+        self._mobile_step_last: str = ""
         self.flag_photo: str | int | None = None
         self.photo: str | None = None
         self.pseudo: str | None = None
@@ -192,6 +214,189 @@ class _BaseAkinator:
         # Aliases for older parameter names
         self.flaresolverr_url = self.solver_url
         self.flaresolverr_timeout = self.solver_timeout
+
+    @property
+    def active_transport(self) -> str | None:
+        """Transport pinned for the current game, or None before a successful start."""
+        return self._active_transport
+
+    @staticmethod
+    def _start_order(transport: str) -> tuple[str, ...]:
+        if transport == "auto":
+            return ("mobile", "web")
+        return (transport,)
+
+    def _reset_start_state(self) -> None:
+        self._active_transport = None
+        self.flag_photo = None
+        self.photo = None
+        self.pseudo = None
+        self.session = None
+        self.signature = None
+        self.identifiant = None
+        self.question = None
+        self.progression = None
+        self.step = None
+        self._answer_depth = None
+        self.akitude = None
+        self._answer_scores = None
+        self._mood_states = ["serein+"]
+        self._akitude_history = ["serein_2"]
+        self.step_last_proposition = ""
+        self.finished = False
+        self.win = False
+        self.no_question = False
+        self.child_mode_blocked = False
+        self.soundlike = False
+        self.id_proposition = ""
+        self.name_proposition = ""
+        self.description_proposition = ""
+        self.proposition_message = ""
+        self.completion = "OK"
+        self._mobile_base_urls = []
+        self._mobile_uri = None
+        self._mobile_uid = None
+        self._mobile_channel = None
+        self._mobile_element_id = ""
+        self._mobile_excluded_ids = set()
+        self._mobile_unusable = False
+        self._mobile_step_last = ""
+
+    def _apply_mobile_start(self, start: MobileStart) -> None:
+        self._mobile_channel = start.channel
+        self.session = start.session
+        self.signature = start.signature
+        self.identifiant = self._mobile_uid
+        step_info = start.step_info
+        question = step_info.get("question")
+        if question is None:
+            raise AkinatorServerError(
+                "Akinator start response did not include a question"
+            )
+        self.question = html.unescape(str(question))
+        self.step = str(step_info.get("step", "0"))
+        self.progression = str(step_info.get("progression", "0.00000"))
+        self.akitude = "defi.png"
+        self._mood_states = ["serein+"]
+        self._akitude_history = ["defi"]
+        self._answer_scores = parse_scores(step_info)
+        self._answer_depth = 0
+        self.proposition_message = "I think of"
+        self._mobile_excluded_ids = set()
+        self._mobile_element_id = ""
+        self._mobile_step_last = ""
+        self._mobile_unusable = False
+        self.finished = False
+        self.win = False
+        self.no_question = False
+        self.child_mode_blocked = False
+        self.soundlike = False
+        self.id_proposition = ""
+        self.name_proposition = ""
+        self.description_proposition = ""
+        self.photo = None
+        self.flag_photo = None
+        self.pseudo = None
+        self.completion = "OK"
+
+    def _apply_mobile_question(
+        self,
+        parameters: dict[str, Any],
+        *,
+        answer_index: int | None = None,
+        going_back: bool = False,
+    ) -> None:
+        question = parameters.get("question")
+        if question is None:
+            raise AkinatorServerError("Akinator response did not include a question")
+        if going_back:
+            self._restore_akitude()
+        elif answer_index is not None:
+            self._advance_akitude(answer_index)
+        self.question = html.unescape(str(question))
+        if parameters.get("step") is not None:
+            self.step = str(parameters["step"])
+        if parameters.get("progression") is not None:
+            self.progression = str(parameters["progression"])
+        self.finished = False
+        self.win = False
+        self.no_question = False
+        self.child_mode_blocked = False
+        self.soundlike = False
+        self.id_proposition = ""
+        self.name_proposition = ""
+        self.description_proposition = ""
+        self.photo = None
+        self.flag_photo = None
+        self.pseudo = None
+        self._mobile_element_id = ""
+        scores = parse_scores(parameters)
+        if scores is not None:
+            self._answer_scores = scores
+        elif answer_index is not None or going_back:
+            self._answer_scores = None
+        self.completion = "OK"
+
+    def _apply_mobile_proposal(self, proposal: dict[str, Any]) -> None:
+        if proposal["blocked"]:
+            self._show_proposal_akitude()
+            self.child_mode_blocked = True
+            self.finished = True
+            self.win = False
+            self.no_question = False
+            self.soundlike = False
+            self.id_proposition = ""
+            self.name_proposition = ""
+            self.description_proposition = ""
+            self.pseudo = None
+            self.photo = None
+            self.flag_photo = None
+            self.completion = "OK"
+            return
+        self._mobile_element_id = proposal["id"]
+        self.id_proposition = proposal["id"]
+        self.name_proposition = proposal["name"]
+        self.description_proposition = proposal["description"]
+        self.photo = proposal["photo"]
+        self.flag_photo = proposal["flag_photo"]
+        self.pseudo = proposal["pseudo"]
+        self._show_proposal_akitude()
+        self.win = True
+        self.finished = False
+        self.no_question = False
+        self.child_mode_blocked = False
+        self.soundlike = False
+        self.step_last_proposition = str(self.step or "")
+        self._mobile_step_last = str(self.step or "")
+        self.completion = "OK"
+
+    def _apply_mobile_soundlike(self, completion: str) -> None:
+        self.finished = True
+        self.win = False
+        self.no_question = False
+        self.child_mode_blocked = False
+        self.soundlike = True
+        self.id_proposition = ""
+        self.name_proposition = ""
+        self.description_proposition = ""
+        self.pseudo = None
+        self.photo = None
+        self.flag_photo = None
+        self._mobile_element_id = ""
+        self.completion = completion or "SOUNDLIKE"
+
+    def _mobile_guess_due(self) -> bool:
+        try:
+            return float(self.progression or 0) >= GUESS_THRESHOLD
+        except (TypeError, ValueError):
+            return False
+
+    def _apply_mobile_candidate(self, element: dict[str, Any]) -> bool:
+        proposal = parse_proposal(element)
+        if proposal is None or proposal["id"] in self._mobile_excluded_ids:
+            return False
+        self._apply_mobile_proposal(proposal)
+        return True
 
     def _set_region(self, lang: str, mode: str) -> None:
         """Resolve and validate language purely from local dicts — no network call."""

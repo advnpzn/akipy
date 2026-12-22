@@ -22,6 +22,8 @@ A Python wrapper library for the Akinator game API. Akinator is the popular web-
 ## Features
 
 - Both synchronous and asynchronous API support
+- Automatic transport fallback (`auto`): mobile JSON API first, website fallback
+- Optional explicit `web` or `mobile` transport selection
 - Context manager support for automatic resource cleanup
 - Type hints for better IDE support
 - Comprehensive error handling with custom exceptions
@@ -151,7 +153,39 @@ An expired or out-of-sync session raises `AkinatorServerError` when Akinator
 returns `completion="KO"`. A session timeout raises `TimeoutError`. Start a
 new game in either case. See [Errors](#errors) for Cloudflare and solver errors.
 
-## Cloudflare / challenge solvers (optional)
+## Transports
+
+`akipy` supports two backends and picks one for the lifetime of each game:
+
+| `transport` | Behavior |
+|---|---|
+| `"auto"` (default) | Try the mobile JSON API first; if starting fails, try the website (including the configured solver, if any). |
+| `"mobile"` | Use only Akinator's mobile JSON API. |
+| `"web"` | Use only the public website, with the optional challenge solver. |
+
+```python
+aki = akipy.Akinator()                       # auto (mobile first, then web)
+aki = akipy.Akinator(transport="web")        # force website
+aki = akipy.Akinator(transport="mobile")     # force mobile API
+aki.start_game()
+print(aki.active_transport)                  # "mobile" or "web"
+```
+
+A started game stays on the transport it selected. `active_transport` is
+`None` before a successful start and after a failed start. Calling
+`start_game()` again negotiates fresh; mobile games get a new device UID.
+
+If every auto transport fails to start, `StartGameError` is raised with
+`web_error` and `mobile_error` attributes. If a transport error leaves game
+state uncertain (for example, an exclusion rejection was acknowledged but the
+continuation question failed), `GameStateUnknownError` is raised and further
+game actions require starting a new game.
+
+Mobile games still provide `akitude` and `akitude_url` / `akinator_image_url`
+using the same mood PNG logic and website URL as web games, plus character
+`photo` URLs from proposal responses.
+
+# Cloudflare / challenge solvers (optional)
 
 Most games work without a solver. akipy sends a browser-style User-Agent on
 normal HTTP requests. If Cloudflare challenges those requests, you can pass a
@@ -163,7 +197,11 @@ solver that speaks the [FlareSolverr v2](https://github.com/FlareSolverr/FlareSo
 | [TRAWL](https://github.com/germondai/trawl) | FlareSolverr-compatible API |
 | Other v2-compatible proxies | Same request format |
 
-Direct requests run first. On a Cloudflare challenge, akipy calls the solver once, applies cookies and User-Agent to the client, then continues over normal HTTP.
+Direct requests run first on the web transport. On a Cloudflare challenge,
+akipy calls the solver once, applies cookies and User-Agent to the client, then
+continues over normal HTTP. Solver settings apply only to the web transport.
+In `auto`, the mobile transport is tried before the website; use
+`transport="web"` to always take the website/solver path.
 
 ### Run a solver locally
 
@@ -198,6 +236,9 @@ Or set the env var:
 ```bash
 export AKIPY_SOLVER_URL="http://localhost:8191"
 ```
+
+Solver URL precedence is unchanged: an explicit `solver_url` wins, `None` allows
+the environment lookup, and `solver_url=""` disables the solver.
 
 `AKIPY_FLARESOLVERR_URL` and `flaresolverr_url=` still work as aliases.
 

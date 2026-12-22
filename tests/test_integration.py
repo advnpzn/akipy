@@ -86,7 +86,11 @@ def _apply_clearance(client: httpx.Client | httpx.AsyncClient, clearance: dict) 
 @pytest.fixture
 def aki(solver_url: str, cf_clearance: dict):
     """Sync Akinator with solver + pre-warmed CF cookies."""
-    with Akinator(solver_url=solver_url, solver_timeout=_SOLVER_TIMEOUT_MS) as instance:
+    with Akinator(
+        solver_url=solver_url,
+        solver_timeout=_SOLVER_TIMEOUT_MS,
+        transport="web",
+    ) as instance:
         instance.client = httpx.Client(timeout=30.0)
         _apply_clearance(instance.client, cf_clearance)
         yield instance
@@ -96,7 +100,9 @@ def aki(solver_url: str, cf_clearance: dict):
 async def async_aki(solver_url: str, cf_clearance: dict):
     """Async Akinator with solver + pre-warmed CF cookies."""
     async with AsyncAkinator(
-        solver_url=solver_url, solver_timeout=_SOLVER_TIMEOUT_MS
+        solver_url=solver_url,
+        solver_timeout=_SOLVER_TIMEOUT_MS,
+        transport="web",
     ) as instance:
         instance.client = httpx.AsyncClient(timeout=30.0)
         _apply_clearance(instance.client, cf_clearance)
@@ -155,7 +161,7 @@ class TestSyncIntegration:
     def test_all_answer_types_accepted(self, solver_url: str):
         """All five answer strings and their integer equivalents must be accepted."""
         answers = ["yes", "no", "i dont know", "probably", "probably not"]
-        with Akinator(solver_url=solver_url) as aki:
+        with Akinator(solver_url=solver_url, transport="web") as aki:
             aki.start_game("en")
             for ans in answers:
                 if aki.win or aki.finished:
@@ -163,7 +169,7 @@ class TestSyncIntegration:
                 aki.answer(ans)
 
         # Integer equivalents
-        with Akinator(solver_url=solver_url) as aki:
+        with Akinator(solver_url=solver_url, transport="web") as aki:
             aki.start_game("en")
             for ans in range(5):
                 if aki.win or aki.finished:
@@ -327,7 +333,7 @@ class TestAsyncIntegration:
     @pytest.mark.asyncio
     async def test_all_answer_types_accepted(self, solver_url: str):
         answers = ["yes", "no", "i dont know", "probably", "probably not"]
-        async with AsyncAkinator(solver_url=solver_url) as aki:
+        async with AsyncAkinator(solver_url=solver_url, transport="web") as aki:
             await aki.start_game("en")
             for ans in answers:
                 if aki.win or aki.finished:

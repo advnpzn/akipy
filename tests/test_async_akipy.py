@@ -42,7 +42,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with default English language"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         mock_response = mocker.Mock(spec=httpx.Response)
         mock_response.status_code = 200
@@ -71,7 +71,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with a specific language"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         mock_response = mocker.Mock(spec=httpx.Response)
         mock_response.status_code = 200
@@ -92,7 +92,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with language code"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         mock_response = mocker.Mock(spec=httpx.Response)
         mock_response.status_code = 200
@@ -113,7 +113,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with child mode enabled"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         # Need to set child_mode BEFORE calling start_game
         aki.child_mode = True
@@ -147,7 +147,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with default theme"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         mock_response = mocker.Mock(spec=httpx.Response)
         mock_response.status_code = 200
@@ -170,7 +170,7 @@ class TestAsyncAkinatorStartGame:
         self, mocker, mock_game_initialization_response
     ):
         """Test starting game with a specific theme and language"""
-        aki = AsyncAkinator()
+        aki = AsyncAkinator(transport="web")
 
         mock_response = mocker.Mock(spec=httpx.Response)
         mock_response.status_code = 200

@@ -12,9 +12,12 @@ from .exceptions import (
     CantGoBackAnyFurther,
     CloudflareBlockedError,
     FlareSolverrError,
+    GameStateUnknownError,
     InvalidChoiceError,
     InvalidLanguageError,
+    InvalidThemeError,
     SolverError,
+    StartGameError,
 )
 
 __all__ = [
@@ -24,7 +27,10 @@ __all__ = [
     "CantGoBackAnyFurther",
     "CloudflareBlockedError",
     "FlareSolverrError",
+    "GameStateUnknownError",
     "InvalidChoiceError",
     "InvalidLanguageError",
+    "InvalidThemeError",
     "SolverError",
+    "StartGameError",
 ]
