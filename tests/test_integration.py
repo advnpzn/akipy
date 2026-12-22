@@ -27,6 +27,7 @@ import pytest
 
 from akipy import Akinator
 from akipy.async_akinator import Akinator as AsyncAkinator
+from akipy.exceptions import SolverUnavailableError
 from akipy.solver import apply_solver_solution, normalize_solver_url, solve_challenge
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -68,15 +69,20 @@ def cf_clearance(solver_url: str) -> dict:
     Warm Cloudflare clearance once per module via GET on the site origin.
 
     Avoids every test opening a new FlareSolverr browser solve (often times out
-    when runs are stacked on CI).
+    when runs are stacked on CI). If the external solver is unavailable or
+    times out, skip website integration tests while independent mobile
+    integration coverage still runs.
     """
-    return solve_challenge(
-        solver_url=solver_url,
-        url="https://en.akinator.com/",
-        method="GET",
-        data=None,
-        max_timeout=_SOLVER_TIMEOUT_MS,
-    )
+    try:
+        return solve_challenge(
+            solver_url=solver_url,
+            url="https://en.akinator.com/",
+            method="GET",
+            data=None,
+            max_timeout=_SOLVER_TIMEOUT_MS,
+        )
+    except SolverUnavailableError as exc:
+        pytest.skip(f"Challenge solver unavailable: {exc}")
 
 
 def _apply_clearance(client: httpx.Client | httpx.AsyncClient, clearance: dict) -> None:
@@ -86,7 +92,11 @@ def _apply_clearance(client: httpx.Client | httpx.AsyncClient, clearance: dict) 
 @pytest.fixture
 def aki(solver_url: str, cf_clearance: dict):
     """Sync Akinator with solver + pre-warmed CF cookies."""
-    with Akinator(solver_url=solver_url, solver_timeout=_SOLVER_TIMEOUT_MS) as instance:
+    with Akinator(
+        solver_url=solver_url,
+        solver_timeout=_SOLVER_TIMEOUT_MS,
+        transport="web",
+    ) as instance:
         instance.client = httpx.Client(timeout=30.0)
         _apply_clearance(instance.client, cf_clearance)
         yield instance
@@ -96,7 +106,9 @@ def aki(solver_url: str, cf_clearance: dict):
 async def async_aki(solver_url: str, cf_clearance: dict):
     """Async Akinator with solver + pre-warmed CF cookies."""
     async with AsyncAkinator(
-        solver_url=solver_url, solver_timeout=_SOLVER_TIMEOUT_MS
+        solver_url=solver_url,
+        solver_timeout=_SOLVER_TIMEOUT_MS,
+        transport="web",
     ) as instance:
         instance.client = httpx.AsyncClient(timeout=30.0)
         _apply_clearance(instance.client, cf_clearance)
@@ -155,7 +167,7 @@ class TestSyncIntegration:
     def test_all_answer_types_accepted(self, solver_url: str):
         """All five answer strings and their integer equivalents must be accepted."""
         answers = ["yes", "no", "i dont know", "probably", "probably not"]
-        with Akinator(solver_url=solver_url) as aki:
+        with Akinator(solver_url=solver_url, transport="web") as aki:
             aki.start_game("en")
             for ans in answers:
                 if aki.win or aki.finished:
@@ -163,7 +175,7 @@ class TestSyncIntegration:
                 aki.answer(ans)
 
         # Integer equivalents
-        with Akinator(solver_url=solver_url) as aki:
+        with Akinator(solver_url=solver_url, transport="web") as aki:
             aki.start_game("en")
             for ans in range(5):
                 if aki.win or aki.finished:
@@ -288,7 +300,7 @@ class TestSyncIntegration:
 
     def test_game_mode_object(self, aki: Akinator):
         """Different game modes must result in the proper index for the specified language"""
-        aki.start_game("en", game_mode="a")
+        aki.start_game("en", game_mode="o")
         assert aki.theme == 2
         assert isinstance(aki.theme, int)
         assert isinstance(aki.question, str) and len(aki.question) > 0
@@ -327,7 +339,7 @@ class TestAsyncIntegration:
     @pytest.mark.asyncio
     async def test_all_answer_types_accepted(self, solver_url: str):
         answers = ["yes", "no", "i dont know", "probably", "probably not"]
-        async with AsyncAkinator(solver_url=solver_url) as aki:
+        async with AsyncAkinator(solver_url=solver_url, transport="web") as aki:
             await aki.start_game("en")
             for ans in answers:
                 if aki.win or aki.finished:
@@ -409,25 +421,25 @@ class TestAsyncIntegration:
         assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode(self, aki: Akinator):
-        await aki.start_game("en", game_mode="c")
-        assert aki.theme == 1
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="c")
+        assert async_aki.theme == 1
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode_animal(self, aki: Akinator):
-        await aki.start_game("en", game_mode="a")
-        assert aki.theme == 14
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode_animal(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="a")
+        assert async_aki.theme == 14
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @pytest.mark.asyncio
-    async def test_game_mode_object(self, aki: Akinator):
-        await aki.start_game("en", game_mode="a")
-        assert aki.theme == 2
-        assert isinstance(aki.theme, int)
-        assert isinstance(aki.question, str) and len(aki.question) > 0
+    async def test_game_mode_object(self, async_aki: AsyncAkinator):
+        await async_aki.start_game("en", game_mode="o")
+        assert async_aki.theme == 2
+        assert isinstance(async_aki.theme, int)
+        assert isinstance(async_aki.question, str) and len(async_aki.question) > 0
 
     @core
     @pytest.mark.asyncio

@@ -28,6 +28,27 @@ class AkinatorServerError(RuntimeError):
     pass
 
 
+class StartGameError(AkinatorServerError):
+    """Raise when every configured transport failed to start a game."""
+
+    def __init__(
+        self,
+        message: str = "Could not start an Akinator game with any transport",
+        *,
+        web_error: BaseException | None = None,
+        mobile_error: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.web_error = web_error
+        self.mobile_error = mobile_error
+
+
+class GameStateUnknownError(AkinatorServerError):
+    """Raise when a request may have changed server state and the game is unusable."""
+
+    pass
+
+
 class CloudflareBlockedError(Exception):
     """Raise when Cloudflare blocks the request and no challenge solver is configured."""
 
@@ -44,7 +65,13 @@ class CloudflareBlockedError(Exception):
 
 
 class SolverError(Exception):
-    """Raise when a challenge solver (FlareSolverr, TRAWL, etc.) fails or returns non-ok."""
+    """Raise when a challenge solver (FlareSolverr, TRAWL, etc.) fails or returns bad data."""
+
+    pass
+
+
+class SolverUnavailableError(SolverError):
+    """Raise when a challenge solver cannot be reached or reports an external failure."""
 
     pass
 

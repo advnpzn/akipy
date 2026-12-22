@@ -219,6 +219,93 @@ class TestApplySolutionAndResponseFromSolution:
         assert "cleared" in resp.text
 
 
+def test_response_from_solution_strips_decoded_encoding_headers():
+    resp = response_from_solution(
+        {
+            "status": 200,
+            "response": "decoded body",
+            "headers": {
+                "Content-Type": "text/html",
+                "Content-Encoding": "gzip",
+                "Content-Length": "99999",
+                "Transfer-Encoding": "chunked",
+            },
+        },
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    assert resp.status_code == 200
+    assert resp.text == "decoded body"
+    assert "content-encoding" not in resp.headers
+    assert resp.headers["content-length"] == str(len("decoded body"))
+
+
+def test_is_cloudflare_challenge_detects_cf_mitigated_header():
+    response = httpx.Response(
+        200,
+        headers={"cf-mitigated": "challenge", "content-type": "text/html"},
+        content=b"<html>generic interstitial</html>",
+        request=httpx.Request("GET", "https://example.com"),
+    )
+    assert is_cloudflare_challenge(response) is True
+
+
+@pytest.mark.parametrize("body", [[], {}, False, 0, "   ", b"\t"])
+def test_invalid_final_solver_body_is_rejected(body):
+    from akipy.utils import _checked_solution_response
+
+    with pytest.raises(SolverError):
+        _checked_solution_response({"status": 200, "response": body})
+
+
+def test_solver_response_classification():
+    from akipy.exceptions import SolverUnavailableError
+    from akipy.solver import solve_challenge
+
+    cases = [
+        (200, [], SolverError),
+        (200, {}, SolverError),
+        (400, {"status": "error", "message": "Missing cmd"}, SolverError),
+        (400, {"status": "error", "message": "Invalid connection option"}, SolverError),
+        (
+            200,
+            {"status": "error", "message": "maxTimeout must be numeric"},
+            SolverError,
+        ),
+        (
+            200,
+            {"status": "error", "message": "Timeout after 180 seconds"},
+            SolverUnavailableError,
+        ),
+        (408, {}, SolverUnavailableError),
+        (429, [], SolverUnavailableError),
+        (503, [], SolverUnavailableError),
+        (200, {"status": "ok"}, SolverError),
+        (
+            503,
+            {"status": "error", "message": "Service unavailable"},
+            SolverUnavailableError,
+        ),
+    ]
+    for status, body, expected in cases:
+        with httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request, status=status, body=body: httpx.Response(
+                    status, json=body
+                )
+            )
+        ) as client:
+            with pytest.raises(SolverError) as caught:
+                solve_challenge(
+                    "https://solver.test",
+                    "https://website.test",
+                    "GET",
+                    client=client,
+                )
+            assert isinstance(caught.value, SolverUnavailableError) == (
+                expected is SolverUnavailableError
+            )
+
+
 class TestRequestHandlerCloudflare:
     def test_success_skips_solver(self, mocker):
         mock_client = mocker.Mock(spec=httpx.Client)
@@ -406,6 +493,111 @@ class TestRequestHandlerCloudflare:
         )
         assert resp.status_code == 200
         assert mock_client.request.await_count == 2
+
+    def test_cf_solver_does_not_replay_mutating_post(self, mocker):
+        mock_client = mocker.Mock(spec=httpx.Client)
+        mock_client.headers = httpx.Headers()
+        mock_client.cookies = httpx.Cookies()
+        cf = httpx.Response(
+            403,
+            headers={"cf-ray": "x", "server": "cloudflare"},
+            content=b"Just a moment...",
+            request=httpx.Request("POST", "https://en.akinator.com/answer"),
+        )
+        mock_client.request.side_effect = [cf, cf]
+        harvest = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "<html>origin</html>",
+        }
+        solved = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "applied once",
+        }
+        solve = mocker.patch(
+            "akipy.utils.solve_challenge", side_effect=[harvest, solved]
+        )
+        mocker.patch("akipy.utils.apply_solver_solution")
+
+        resp = request_handler(
+            url="https://en.akinator.com/answer",
+            method="POST",
+            data={"step": "1"},
+            client=mock_client,
+            solver_url="http://localhost:8191/v1",
+        )
+        assert resp.text == "applied once"
+        assert mock_client.request.call_count == 2
+        assert solve.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_async_cf_solver_does_not_replay_mutating_post(self, mocker):
+        mock_client = mocker.Mock(spec=httpx.AsyncClient)
+        mock_client.headers = httpx.Headers()
+        mock_client.cookies = httpx.Cookies()
+        cf = httpx.Response(
+            403,
+            headers={"cf-ray": "x", "server": "cloudflare"},
+            content=b"Just a moment...",
+            request=httpx.Request("POST", "https://en.akinator.com/answer"),
+        )
+        mock_client.request = AsyncMock(side_effect=[cf, cf])
+        harvest = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "<html>origin</html>",
+        }
+        solved = {
+            "status": 200,
+            "userAgent": "Mozilla/5.0 Cleared",
+            "cookies": [{"name": "cf_clearance", "value": "abc"}],
+            "response": "applied once",
+        }
+        solve = mocker.patch(
+            "akipy.utils.async_solve_challenge",
+            new=AsyncMock(side_effect=[harvest, solved]),
+        )
+        mocker.patch("akipy.utils.apply_solver_solution")
+
+        resp = await async_request_handler(
+            url="https://en.akinator.com/answer",
+            method="POST",
+            data={"step": "1"},
+            client=mock_client,
+            solver_url="http://localhost:8191/v1",
+        )
+        assert resp.text == "applied once"
+        assert mock_client.request.await_count == 2
+        assert solve.await_count == 2
+
+
+def test_solver_parser_typeerror_propagates_not_solver_error(mocker):
+    from akipy.solver import solve_challenge
+
+    mocker.patch(
+        "akipy.solver.httpx.Client.post",
+        return_value=httpx.Response(200, json={"status": "ok", "solution": {}}),
+    )
+    mocker.patch(
+        "akipy.solver._parse_solver_response",
+        side_effect=TypeError("simulated parser regression"),
+    )
+    with pytest.raises(TypeError, match="simulated parser regression"):
+        solve_challenge("https://solver.test", "https://example.test", "GET")
+
+
+def test_web_integration_fixture_only_skips_solver_outage(mocker):
+    from tests import test_integration as web_tests
+
+    mocker.patch.object(
+        web_tests, "solve_challenge", side_effect=TypeError("programming error")
+    )
+    with pytest.raises(TypeError, match="programming error"):
+        web_tests.cf_clearance.__wrapped__("https://solver.test")
 
 
 class TestAkinatorConstructor:

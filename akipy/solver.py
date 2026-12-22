@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
 
-from .exceptions import CloudflareBlockedError, SolverError
+from .exceptions import CloudflareBlockedError, SolverError, SolverUnavailableError
 
 # FlareSolverr often needs >60s on cold CF challenges (CI datacenter IPs).
 DEFAULT_SOLVER_TIMEOUT_MS = 120_000
@@ -85,9 +85,14 @@ def is_cloudflare_challenge(response: httpx.Response) -> bool:
     try:
         server = headers.get("server", "").lower()
         has_cf_ray = "cf-ray" in headers
+        cf_mitigated = str(headers.get("cf-mitigated", "") or "").lower()
     except Exception:
         server = ""
         has_cf_ray = False
+        cf_mitigated = ""
+
+    if "challenge" in cf_mitigated:
+        return True
 
     try:
         body = response.text or ""
@@ -172,15 +177,67 @@ def apply_solver_solution(
 apply_flaresolverr_solution = apply_solver_solution  # alias
 
 
-def _parse_solver_response(payload: dict[str, Any]) -> dict[str, Any]:
+_OUTAGE_MESSAGE_MARKERS = (
+    "timeout",
+    "timed out",
+    "unavailable",
+    "connection",
+    "connect",
+    "refused",
+    "reset",
+    "temporarily",
+    "overloaded",
+    "rate limit",
+    "service error",
+    "server error",
+)
+
+
+def _is_outage_message(message: str) -> bool:
+    # A request field such as maxTimeout is not a report of a timeout.
+    return any(
+        re.search(rf"\b{re.escape(marker)}", message, re.IGNORECASE)
+        for marker in _OUTAGE_MESSAGE_MARKERS
+    )
+
+
+def _parse_solver_response(payload: Any, *, http_status: int = 200) -> dict[str, Any]:
+    message = ""
+    if isinstance(payload, dict):
+        message = str(payload.get("message") or payload.get("error") or "")
+    if http_status >= 500 or http_status in (408, 429):
+        raise SolverUnavailableError(
+            f"Challenge solver failed: {message or http_status}"
+        )
+    if http_status >= 400:
+        raise SolverError(
+            f"Challenge solver rejected the request: {message or http_status}"
+        )
+    if not isinstance(payload, dict):
+        raise SolverError(
+            f"Challenge solver returned a non-object response: {type(payload).__name__}"
+        )
     status = payload.get("status")
     if status != "ok":
-        message = payload.get("message") or payload.get("error") or str(payload)
-        raise SolverError(f"Challenge solver failed: {message}")
+        if status == "error" and _is_outage_message(message):
+            raise SolverUnavailableError(
+                f"Challenge solver failed: {message or payload!r}"
+            )
+        raise SolverError(f"Challenge solver failed: {message or payload!r}")
     solution = payload.get("solution")
     if not isinstance(solution, dict):
         raise SolverError("Challenge solver response missing solution object")
     return solution
+
+
+def _read_solver_response(resp: httpx.Response) -> dict[str, Any]:
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        if resp.status_code < 400:
+            raise SolverError("Challenge solver returned invalid JSON") from exc
+        body = None  # Classify the HTTP failure even without a JSON error body.
+    return _parse_solver_response(body, http_status=resp.status_code)
 
 
 def solve_challenge(
@@ -204,28 +261,17 @@ def solve_challenge(
     owns_client = client is None
     solver_client = client or httpx.Client(timeout=max(max_timeout / 1000 + 30, 90))
     try:
-        resp = solver_client.post(
-            endpoint,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        # Prefer structured solver errors (e.g. TRAWL 400 JSON) over bare HTTP status
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-            except Exception:
-                body = None
-            if isinstance(body, dict) and body.get("status") == "error":
-                message = body.get("message") or body.get("error") or resp.text
-                raise SolverError(f"Challenge solver failed: {message}")
-            resp.raise_for_status()
-        return _parse_solver_response(resp.json())
-    except SolverError:
-        raise
-    except Exception as e:
-        raise SolverError(
-            f"Failed to contact challenge solver at {endpoint}: {e}"
-        ) from e
+        try:
+            resp = solver_client.post(
+                endpoint,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+        except httpx.HTTPError as e:
+            raise SolverUnavailableError(
+                f"Failed to contact challenge solver at {endpoint}: {e}"
+            ) from e
+        return _read_solver_response(resp)
     finally:
         if owns_client:
             solver_client.close()
@@ -249,27 +295,17 @@ async def async_solve_challenge(
         timeout=max(max_timeout / 1000 + 30, 90)
     )
     try:
-        resp = await solver_client.post(
-            endpoint,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        if resp.status_code >= 400:
-            try:
-                body = resp.json()
-            except Exception:
-                body = None
-            if isinstance(body, dict) and body.get("status") == "error":
-                message = body.get("message") or body.get("error") or resp.text
-                raise SolverError(f"Challenge solver failed: {message}")
-            resp.raise_for_status()
-        return _parse_solver_response(resp.json())
-    except SolverError:
-        raise
-    except Exception as e:
-        raise SolverError(
-            f"Failed to contact challenge solver at {endpoint}: {e}"
-        ) from e
+        try:
+            resp = await solver_client.post(
+                endpoint,
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+        except httpx.HTTPError as e:
+            raise SolverUnavailableError(
+                f"Failed to contact challenge solver at {endpoint}: {e}"
+            ) from e
+        return _read_solver_response(resp)
     finally:
         if owns_client:
             await solver_client.aclose()
@@ -315,6 +351,13 @@ def response_from_solution(
     sol_headers = solution.get("headers") or {}
     if isinstance(sol_headers, dict):
         headers = {str(k): str(v) for k, v in sol_headers.items()}
+    # Solver responses are already decoded text/bytes. Retaining encoding or
+    # length headers from the upstream response makes httpx try to decompress
+    # or truncate the reconstructed body.
+    stripped = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+    headers = {
+        key: value for key, value in headers.items() if key.lower() not in stripped
+    }
 
     return httpx.Response(
         status_code=status,

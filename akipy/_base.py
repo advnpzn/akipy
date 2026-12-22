@@ -3,139 +3,61 @@
 from __future__ import annotations
 
 import html
-import json
 import os
-import re
 from typing import Any
 
 import httpx
 
-from .dicts import THEME_ID, THEMES, LANG_MAP
-from .exceptions import AkinatorServerError, InvalidLanguageError, InvalidThemeError
+from ._backends.web import (
+    AKITUDE_IMAGE_PATTERN,
+    ALREADY_PLAYED_PATTERN,
+    IDENTIFIANT_PATTERN,
+    PROPOSITION_PATTERN,
+    QUESTION_PATTERN,
+    SESSION_PATTERN,
+    SIGNATURE_PATTERN,
+    STORAGE_ANSWER_SCORES_PATTERN,
+    STORAGE_IDENTIFIANT_PATTERN,
+    STORAGE_PROGRESSION_PATTERN,
+    STORAGE_SESSION_PATTERN,
+    STORAGE_STEP_PATTERN,
+    TIMES_PATTERN,
+    TIMES_SELECTED_PATTERN,
+    WIN_MESSAGE_PATTERN,
+    parse_api_json,
+    parse_init_response_data,
+)
+from ._mood import parse_answer_scores as _parse_answer_scores
+from ._state import GameStateMixin
+from .exceptions import AkinatorServerError
 from .solver import (
     DEFAULT_SOLVER_TIMEOUT_MS,
     normalize_solver_url,
 )
 
-# Compiled once at import time, shared by both subclasses
-SESSION_PATTERN = re.compile(r"#session'\).val\('(.+?)'\)")
-SIGNATURE_PATTERN = re.compile(r"#signature'\).val\('(.+?)'\)")
-IDENTIFIANT_PATTERN = re.compile(r"#identifiant'\).val\('(.+?)'\)")
-STORAGE_SESSION_PATTERN = re.compile(r"localStorage\.setItem\('session',\s*'(.+?)'\)")
-STORAGE_IDENTIFIANT_PATTERN = re.compile(
-    r"localStorage\.setItem\('identifiant',\s*'(.+?)'\)"
-)
-STORAGE_STEP_PATTERN = re.compile(r"localStorage\.setItem\('step',\s*'(.+?)'\)")
-STORAGE_PROGRESSION_PATTERN = re.compile(
-    r"localStorage\.setItem\('progression',\s*'(.+?)'\)"
-)
-STORAGE_ANSWER_SCORES_PATTERN = re.compile(
-    r"localStorage\.setItem\('trouvitudesReponses',\s*'([^']+)'\)"
-)
-QUESTION_PATTERN = re.compile(
-    r'<p\b[^>]*\bid="question-label"[^>]*>(.*?)</p>', re.DOTALL
-)
-PROPOSITION_PATTERN = re.compile(
-    r'<p\b[^>]*\bid="p-sub-bubble"[^>]*>(.*?)</p>', re.DOTALL
-)
-AKITUDE_IMAGE_PATTERN = re.compile(
-    r'<img\b[^>]*\bid="akitude"[^>]*\bsrc="([^"]+)"', re.DOTALL
-)
-WIN_MESSAGE_PATTERN = re.compile(r'<span class="win-sentence">(.+?)<\/span>')
-ALREADY_PLAYED_PATTERN = re.compile(r'let tokenDejaJoue = "([\w\s]+)";')
-TIMES_SELECTED_PATTERN = re.compile(r'let timesSelected = "(\d+)";')
-TIMES_PATTERN = re.compile(r'<span id="timesselected"><\/span>\s+([\w\s]+)<\/span>')
-# Chrome/FlareSolverr JSON viewer wraps payload in <pre>...</pre>
-_PRE_JSON_PATTERN = re.compile(r"<pre[^>]*>(.*?)</pre>", re.DOTALL | re.IGNORECASE)
+__all__ = [
+    "AKITUDE_IMAGE_PATTERN",
+    "ALREADY_PLAYED_PATTERN",
+    "IDENTIFIANT_PATTERN",
+    "PROPOSITION_PATTERN",
+    "QUESTION_PATTERN",
+    "SESSION_PATTERN",
+    "SIGNATURE_PATTERN",
+    "STORAGE_ANSWER_SCORES_PATTERN",
+    "STORAGE_IDENTIFIANT_PATTERN",
+    "STORAGE_PROGRESSION_PATTERN",
+    "STORAGE_SESSION_PATTERN",
+    "STORAGE_STEP_PATTERN",
+    "TIMES_PATTERN",
+    "TIMES_SELECTED_PATTERN",
+    "WIN_MESSAGE_PATTERN",
+    "parse_api_json",
+]
 
-# The site's non-animated PNG fallback uses these mood transitions. The scores
-# are supplied by /game and each question response, but the image name is not.
-_MOOD_IMAGES = {
-    "confiant:confiant": "mobile",
-    "confiant:serein+": "surprise",
-    "confiant:serein-": "surprise",
-    "confiant:inquiet+": "surprise",
-    "confiant:inquiet-": "surprise",
-    "serein+:serein+": "serein_1",
-    "serein+:serein-": "concentration",
-    "serein-:serein-": "serein_2",
-    "serein-:serein+": "inspiration_legere",
-    "serein+:inquiet+": "surprise",
-    "serein+:inquiet-": "surprise",
-    "serein-:inquiet+": "concentration",
-    "serein-:inquiet-": "surprise",
-    "inquiet+:serein+": "inspiration_forte",
-    "inquiet+:serein-": "concentration",
-    "inquiet-:serein+": "inspiration_forte",
-    "inquiet-:serein-": "inspiration_forte",
-    "inquiet+:inquiet+": "inquiet",
-    "inquiet+:inquiet-": "leger_decouragement",
-    "inquiet-:inquiet+": "concentration_intense",
-    "inquiet-:inquiet-": "decouragement",
-    "serein+:confiant": "inspiration_forte",
-    "serein-:confiant": "inspiration_forte",
-    "inquiet+:confiant": "inspiration_forte",
-    "inquiet-:confiant": "inspiration_forte",
-}
+VALID_TRANSPORTS = {"auto", "web", "mobile"}
 
 
-def _mood_for_score(score: float, step: int) -> str:
-    if score >= (50 + step * 1.4 if step <= 30 else 92):
-        return "confiant"
-    if score >= (15 + step * 2.3 if step <= 30 else 85):
-        return "serein+"
-    if score >= (-15 + step * 3 if step <= 30 else 75):
-        return "serein-"
-    if score >= (-25 + step * 2.5 if step <= 30 else 50):
-        return "inquiet+"
-    return "inquiet-"
-
-
-def _parse_answer_scores(value: Any) -> list[float] | None:
-    try:
-        scores = json.loads(value) if isinstance(value, str) else value
-        if not isinstance(scores, list) or len(scores) != 5:
-            return None
-        return [float(score) for score in scores]
-    except (TypeError, ValueError):
-        return None
-
-
-def parse_api_json(text: str) -> Any:
-    """
-    Parse Akinator API JSON from a response body.
-
-    Direct httpx usually returns raw JSON. FlareSolverr (and browsers) may return
-    the same payload wrapped in an HTML JSON-viewer page with a ``<pre>`` block.
-    """
-    raw = (text or "").strip()
-    if not raw:
-        raise ValueError("Empty response body")
-
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        pass
-
-    pre = _PRE_JSON_PATTERN.search(raw)
-    if pre:
-        inner = html.unescape(pre.group(1)).strip()
-        return json.loads(inner)
-
-    # Fallback: first top-level object/array span in the document
-    for opener, closer in (("{", "}"), ("[", "]")):
-        start = raw.find(opener)
-        end = raw.rfind(closer)
-        if start != -1 and end > start:
-            try:
-                return json.loads(raw[start : end + 1])
-            except json.JSONDecodeError:
-                continue
-
-    raise ValueError("No JSON object found in response body")
-
-
-class _BaseAkinator:
+class _BaseAkinator(GameStateMixin):
     """Shared state and pure-Python logic for sync and async Akinator subclasses."""
 
     _validated_languages: set = set()
@@ -144,7 +66,24 @@ class _BaseAkinator:
         self,
         solver_url: str | None = None,
         solver_timeout: int = DEFAULT_SOLVER_TIMEOUT_MS,
+        *,
+        transport: str = "auto",
     ) -> None:
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError("transport must be one of: 'auto', 'web', or 'mobile'")
+        self.transport = transport
+        self._active_transport: str | None = None
+        self._mobile_base_urls: list[str] = []
+        self._mobile_uri: str | None = None
+        self._mobile_uid: str | None = None
+        self._mobile_channel: str | None = None
+        self._mobile_element_id: str = ""
+        self._mobile_excluded_ids: set[str] = set()
+        self._mobile_unusable: bool = False
+        self._mobile_step_last: str = ""
+        self._generation: int = 0
+        self._start_failed: bool = False
+        self._web_unusable: bool = False
         self.flag_photo: str | int | None = None
         self.photo: str | None = None
         self.pseudo: str | None = None
@@ -193,63 +132,21 @@ class _BaseAkinator:
         self.flaresolverr_url = self.solver_url
         self.flaresolverr_timeout = self.solver_timeout
 
-    def _set_region(self, lang: str, mode: str) -> None:
-        """Resolve and validate language purely from local dicts — no network call."""
-        if len(lang) > 2:
-            lang = LANG_MAP.get(lang, lang)
-        else:
-            if lang not in LANG_MAP.values():
-                raise InvalidLanguageError(lang)
-        self.uri = f"https://{lang}.akinator.com"
-        self.lang = lang
-        self.available_themes = THEMES.get(lang, [])
-
-        if mode not in self.available_themes:
-            raise InvalidThemeError(
-                f'Mode "{mode}" is not available in the selected language'
-            )
-
-        self.selected_theme = self.available_themes.index(mode)
-        self.theme = THEME_ID.get(self.available_themes[self.selected_theme], None)
-
     def _parse_init_response(self, text: str) -> None:
         """Extract session credentials and first question from the /game HTML response."""
-        session_m = STORAGE_SESSION_PATTERN.search(text) or SESSION_PATTERN.search(text)
-        signature_m = SIGNATURE_PATTERN.search(text)
-        identifiant_m = STORAGE_IDENTIFIANT_PATTERN.search(
-            text
-        ) or IDENTIFIANT_PATTERN.search(text)
-        if not (session_m and identifiant_m):
-            raise ValueError(
-                "Response does not contain expected data: session or identifiant"
-            )
-        self.session = session_m.group(1)
-        self.signature = signature_m.group(1) if signature_m else None
-        self.identifiant = identifiant_m.group(1)
-
-        question_m = QUESTION_PATTERN.search(text)
-        if not question_m:
-            raise ValueError("Response does not contain expected data: question")
-        self.question = html.unescape(question_m.group(1))
-
-        proposition_m = PROPOSITION_PATTERN.search(text)
-        if not proposition_m:
-            raise ValueError(
-                "Response does not contain expected data: proposition message"
-            )
-        self.proposition_message = html.unescape(proposition_m.group(1))
-
-        image_m = AKITUDE_IMAGE_PATTERN.search(text)
-        step_m = STORAGE_STEP_PATTERN.search(text)
-        progression_m = STORAGE_PROGRESSION_PATTERN.search(text)
-        self.step = step_m.group(1) if step_m else "0"
+        fields = parse_init_response_data(text)
+        self.session = str(fields["session"])
+        signature = fields["signature"]
+        self.signature = str(signature) if signature is not None else None
+        self.identifiant = str(fields["identifiant"])
+        self.question = str(fields["question"])
+        self.proposition_message = str(fields["proposition_message"])
+        self.step = str(fields["step"])
         self._answer_depth = 0
-        self.progression = progression_m.group(1) if progression_m else "0.00000"
-        self.akitude = image_m.group(1).rsplit("/", 1)[-1] if image_m else "defi.png"
-        scores_m = STORAGE_ANSWER_SCORES_PATTERN.search(text)
-        self._answer_scores = (
-            _parse_answer_scores(scores_m.group(1)) if scores_m else None
-        )
+        self.progression = str(fields["progression"])
+        self.akitude = str(fields["akitude"])
+        raw_scores = fields["scores"]
+        self._answer_scores = _parse_answer_scores(raw_scores) if raw_scores else None
         self._mood_states = ["serein+"]
         self._akitude_history = [self.akitude.removesuffix(".png")]
         self.win = False
@@ -309,41 +206,6 @@ class _BaseAkinator:
                 self.flag_photo = None
         else:
             raise NotImplementedError(f"Unable to handle action: {action}")
-
-    def _advance_akitude(self, answer_index: int) -> None:
-        if self._answer_scores is None:
-            return
-        score = self._answer_scores[answer_index]
-        previous = self._mood_states[-1]
-        target = _mood_for_score(score, int(self.step or 0))
-        image = _MOOD_IMAGES.get(f"{previous}:{target}", "serein_2")
-        if (
-            score - float(self.progression or 0) >= 10
-            and previous == target == "inquiet-"
-        ):
-            image = "inquiet"
-        if image == self._akitude_history[-1]:
-            if image == "serein_1":
-                image = "serein_2"
-            elif image == "serein_2":
-                image = "serein_1"
-        self._mood_states.append(target)
-        self._akitude_history.append(image)
-        self.akitude = f"{image}.png"
-
-    def _show_proposal_akitude(self) -> None:
-        self.akitude = (
-            "espoir_anxieux.png"
-            if self._mood_states[-1].startswith("inquiet")
-            else "confiant.png"
-        )
-
-    def _restore_akitude(self) -> None:
-        if len(self._mood_states) > 1:
-            self._mood_states.pop()
-        if len(self._akitude_history) > 1:
-            self._akitude_history.pop()
-        self.akitude = f"{self._akitude_history[-1]}.png"
 
     def handle_response(
         self,

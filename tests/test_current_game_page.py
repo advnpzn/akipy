@@ -64,7 +64,7 @@ def test_sync_current_page_start_and_answer(mocker):
             ),
         ],
     )
-    aki = Akinator(solver_url="")
+    aki = Akinator(solver_url="", transport="web")
     try:
         aki.start_game()
         assert (aki.session, aki.identifiant, aki.signature) == (
@@ -131,7 +131,7 @@ async def test_async_current_page_start_and_answer(mocker):
             ),
         ],
     )
-    async with AsyncAkinator(solver_url="") as aki:
+    async with AsyncAkinator(solver_url="", transport="web") as aki:
         await aki.start_game()
         assert (aki.step, aki.progression, aki.signature) == ("1", "0", None)
         assert aki.akinator_image_url == aki.akitude_url
@@ -186,7 +186,7 @@ def test_png_mood_uses_selected_answer_score_and_restores_on_back(mocker):
             ),
         ],
     )
-    with Akinator(solver_url="") as aki:
+    with Akinator(solver_url="", transport="web") as aki:
         aki.start_game()
         aki.answer("yes")
         assert aki.akitude == "serein_1.png"
@@ -199,7 +199,7 @@ def test_png_mood_uses_selected_answer_score_and_restores_on_back(mocker):
 
 
 def test_png_mood_proposal_uses_current_state():
-    aki = Akinator(solver_url="")
+    aki = Akinator(solver_url="", transport="web")
     try:
         aki._parse_init_response(CURRENT_GAME_HTML)
         aki.step = "10"
